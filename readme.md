@@ -23,15 +23,18 @@ my_manipulator/
 ├── sim/
 │   └── world.py             # 시뮬레이션 환경 + ROS2 Bridge
 ├── controllers/
-│   └── unified_controller.py # 전체 제어 로직 (Phase 관리)
+│   ├── unified_controller.py # 전체 제어 로직 (Phase 관리)
+│   ├── vision_control.py     # Phase 3: 비전 파지 상태머신
+│   └── ros2_controller.py    # 별도 터미널용 ROS2 조작 노드
 │
 ├── vision/
-│   └── detector.py          # 객체 인식 (HSV / YOLO)
+│   └── detector.py          # HSV 감지 (초기 버전, 현재 미사용)
 ├── yolo/
 │   └── generate_dataset.py  # 데이터셋 생성
 │
 ├── utils/
-│   └── cube_utils.py        # 큐브 위치 / attach / detach
+│   ├── cube_utils.py        # 큐브 위치 / 무작위 재배치 / attach (Phase 1, 2)
+│   └── franka_ik.py         # Lula IK 경로 계획
 │
 ├── data_collection/         # 데이터 수집 관련
 ├── config/                  # 설정 파일
@@ -39,6 +42,7 @@ my_manipulator/
 ├── train_rl.py              # RL 학습
 ├── test_rl.py               # RL 테스트
 │
+├── eval_vision_grasp.py     # 무작위 배치 성공률 평가
 ├── camera_debug.py          # 카메라 디버깅
 ├── img/                     # 결과 이미지
 └── readme.md
@@ -129,18 +133,15 @@ model.train(data='dataset/cubes.yaml', epochs=100)
 "
 ```
 
-### 🔍 Detection 방식
+### 🔍 Detection 방식 (YOLO + Depth)
 
-#### 1️⃣ YOLO 기반 (권장)
-- 학습 모델 사용
-
-#### 2️⃣ HSV 기반 (현재 코드)
-- `detector.py`
-
-### 📌 처리 과정
 ```
-RGB → HSV → Threshold → Contour → Bounding Box
+RGB → YOLO bbox → bbox 안의 depth를 월드 좌표로 변환
+    → 큐브 윗면의 최소 외접 사각형 → 중심 위치 + 회전각
 ```
+
+- 카메라 파라미터는 USD 카메라 프림에서 직접 읽습니다
+- 못 찾으면 재촬영하고, 그래도 없으면 실패로 처리합니다 (시뮬레이터 정답 좌표로 대체하지 않음)
 
 ---
 
@@ -160,36 +161,59 @@ RGB → HSV → Threshold → Contour → Bounding Box
 ### 🎮 조작
 
 ```
-1 / 2 / 3 / 4 → Phase 선택
-SPACE → Grasp 실행
+1 / 2 / 3 → Phase 선택 (비전 파지는 3)
+SPACE     → Grasp 실행
+P         → Place
+M         → 4개 큐브 스태킹
+N         → 큐브 무작위 재배치 (위치 + 회전)
 ```
 
 ---
 
-## ⚙️ 동작 흐름
+## ⚙️ 동작 흐름 (Phase 3)
 
 ```
-1. 카메라 이미지 획득
-2. 객체 위치 추출
-3. 가장 가까운 큐브 선택
-4. End Effector 이동
-5. attach (grasp)
-6. 목표 위치 이동
-7. detach (release)
+1. 카메라 촬영 → YOLO + depth로 위치와 회전각 추정
+2. 손가락이 들어갈 자리가 빈 방향으로 손목 회전, IK 경로 계획
+3. 수직 하강 후 그리퍼 닫기
+4. 손가락 폭으로 파지 성공 판정 (실패 시 재시도)
+5. 이동 중 놓침 감시 (놓치면 다시 찾아 파지)
+6. 목표 위치에 반듯하게 놓기
+7. depth로 놓인 높이 확인
 ```
 
 ---
 
 ## 🧩 핵심 로직
 
-### 📍 실시간 위치 추적
-- `RigidPrim.get_world_pose()` 사용
-
 ### 📍 Grasp 방식
-- Fixed Joint 생성
+- Phase 3: 손가락 힘과 마찰만으로 파지
+- Phase 1, 2: 비교용. 정답 좌표와 Fixed Joint 사용
 
 ### 📍 안정성 처리
-- Velocity Reset (튕김 방지)
+- 수직 경로를 아래에서 위로 연속되게 풀어 IK 자세가 튀는 것을 방지
+- PhysX stabilization 비활성화 (켜면 쥔 큐브가 흘러내리고 쌓은 큐브가 미끄러짐)
+
+---
+
+## 📊 성능 평가
+
+```bash
+./python.sh standalone_examples/my_manipulator/eval_vision_grasp.py --trials 5 --seed 2
+./python.sh standalone_examples/my_manipulator/eval_vision_grasp.py --trials 2 --seed 6 --noise off normal strong
+```
+
+노이즈 없음, 무작위 배치 20회(seed 2~5): **스택 80/80**, 쌓인 위치 오차 최대 0.8mm
+
+카메라 노이즈별 비교 (seed 6, 단계마다 같은 무작위 배치 2회)
+
+| 노이즈 | depth 표준편차 (1m) | depth 누락 | RGB 표준편차 | 감지 | 감지 위치 오차 (평균) | 스택 |
+|---|---|---|---|---|---|---|
+| off | 0 | 0% | 0 | 8/8 | 0.0mm | 8/8 |
+| normal | 2mm | 1% | 5 | 8/8 | 2.1mm | 8/8 |
+| strong | 5mm | 5% | 15 | 8/8 | 5.3mm | 8/8 |
+
+노이즈 값은 가정한 것이며 실제 카메라로 측정한 값이 아닙니다.
 
 ---
 
@@ -201,9 +225,29 @@ SPACE → Grasp 실행
 /clock
 /joint_states
 /tf
+/tf_static
 /isaac/rgb
 /isaac/depth
+/isaac/camera_info
+/isaac/pointcloud
+/isaac/cube_detections
+/isaac/ee_pose
+/isaac/stack_status
 ```
+
+### 명령 토픽
+
+```bash
+ros2 topic pub /stack_command std_msgs/String "data: 'start'" --once   # start / stop / reset / status
+```
+
+### RViz2
+
+```bash
+rviz2 -d config/isaac_sim.rviz --ros-args -p use_sim_time:=true
+```
+
+로봇 모델은 `/robot_description` 퍼블리셔가 없어 아직 표시되지 않습니다 (TF 축만 표시).
 
 👉 실제 로봇 시스템 확장 가능
 
@@ -220,7 +264,8 @@ SPACE → Grasp 실행
 # 📌 향후 개선
 
 - YOLO → 실시간 추적 적용
-- Grasp Planning 고도화
+- MoveIt2 연동 (장애물 회피 경로 계획)
+- 카메라 노이즈에 대한 견고성 개선
 - Mobile Robot 결합 (Navigation)
 - 실제 카메라 연동
 

@@ -7,6 +7,7 @@ eval_vision_grasp.py - Phase 3 비전 파지 평가
 실행:
   cd ~/isaac-sim
   ./python.sh standalone_examples/my_manipulator/eval_vision_grasp.py --trials 3 --seed 0
+  ... --noise off normal strong   # 카메라 노이즈 단계별 비교 (같은 배치 사용)
 """
 
 import argparse
@@ -16,7 +17,12 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--trials", type=int, default=3)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--detect-only", action="store_true", help="감지 정확도만 측정")
+parser.add_argument("--noise", nargs="+", default=["off"], choices=["off", "normal", "strong"])
 args = parser.parse_args()
+
+# depth 표준편차(1m 기준, 거리 제곱에 비례), depth 누락 비율, RGB 표준편차(0~255)
+# normal은 보급형 depth 카메라 수준을 가정한 값이며 실측값은 아니다
+NOISE = {"off": (0.0, 0.0, 0.0), "normal": (0.002, 0.01, 5.0), "strong": (0.005, 0.05, 15.0)}
 
 from isaacsim.simulation_app import SimulationApp
 simulation_app = SimulationApp({"headless": True})
@@ -31,6 +37,22 @@ from sim.world import setup_world
 from controllers.unified_controller import UnifiedController, STACK_TARGET_XY
 from controllers.vision_control import COLOR_ORDER, TABLE_TOP_Z, CUBE_SCALE, square_yaw
 from cube_utils import get_cube_pose, shuffle_cubes, _get_rigid_world_pose, HAND_PATH
+
+
+def add_camera_noise(vision, noise, rng):
+    """촬영 결과에 noise['level'] 단계의 노이즈를 더한다."""
+    get_frames = vision._get_frames
+
+    def noisy():
+        rgb, depth = get_frames()
+        sigma, holes, rgb_sigma = NOISE[noise['level']]
+        if rgb is None or sigma == 0.0:
+            return rgb, depth
+        depth = depth + rng.normal(size=depth.shape) * sigma * depth ** 2
+        depth = np.where(rng.random(depth.shape) < holes, 0.0, depth).astype(np.float32)
+        rgb = np.clip(rgb + rng.normal(size=rgb.shape) * rgb_sigma, 0, 255).astype(np.uint8)
+        return rgb, depth
+    vision._get_frames = noisy
 
 
 def track_slip(vision, slips):
@@ -99,9 +121,20 @@ def main():
     ctrl.current_phase = 3
     ctrl.phase3_calibrated = True
     render_only_for_camera(world, ctrl)
-    slips, offsets = [], []
+    slips, noise = [], {'level': "off"}
     track_slip(vision, slips)
+    add_camera_noise(vision, noise, np.random.default_rng(args.seed + 1000))
+    for noise['level'] in args.noise:
+        print(f"[Eval] === noise={noise['level']} ===", flush=True)
+        evaluate(world, ctrl, slips)
+
+
+def evaluate(world, ctrl, slips):
+    vision = ctrl.phase3
+    offsets = []
     rng = np.random.default_rng(args.seed)
+    vision.performance['drops'] = 0
+    slips.clear()
 
     total = len(COLOR_ORDER)
     found, pos_err, yaw_err, stacked = 0, [], [], []
