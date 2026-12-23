@@ -183,6 +183,14 @@ def get_cube_position(cube_index=0):
     return None
 
 
+def get_cube_pose(cube_index):
+    """(위치, yaw) 정답값. 비전 오차 평가용."""
+    pos, rot = _get_rigid_world_pose(f"/World/Cube_{cube_index}")
+    if pos is None:
+        return None
+    return pos, float(np.arctan2(rot[1, 0], rot[0, 0]))
+
+
 def get_all_cubes():
     """모든 큐브 실시간 위치 반환"""
     cubes_info = []
@@ -342,3 +350,36 @@ def print_cubes_status():
         print(f"  Cube_{cube['index']} ({color:6s}): "
               f"({pos[0]:5.3f}, {pos[1]:6.3f}, {pos[2]:5.3f})")
     print(f"{'='*60}\n")
+
+
+def shuffle_cubes(rng=None, keep_out_xy=(0.40, 0.00), max_tries=2000):
+    """
+    큐브를 테이블 위 무작위 위치/각도로 다시 놓는다 (데모·평가용).
+    팔이 닿는 범위 안에서, 스택 위치와 서로 간의 간격을 확보한다.
+    """
+    from omni.isaac.core.prims import RigidPrim
+    rng = rng or np.random.default_rng()
+    placed = []
+    for i in range(len(get_all_cubes())):
+        for _ in range(max_tries):
+            xy = np.array([rng.uniform(0.30, 0.60), rng.uniform(-0.30, 0.30)])
+            if np.linalg.norm(xy) > 0.60 or np.linalg.norm(xy - keep_out_xy) < 0.14:
+                continue
+            if all(np.linalg.norm(xy - p) > 0.10 for p in placed):
+                break
+        else:
+            print("[Cube] 빈 자리를 찾지 못해 셔플을 중단")
+            return False
+        placed.append(xy)
+        detach_joint = get_current_stage().GetPrimAtPath(f"/World/GraspJoint_{i}")
+        if detach_joint and detach_joint.IsValid():
+            get_current_stage().RemovePrim(detach_joint.GetPath())
+        yaw   = rng.uniform(-np.pi, np.pi)
+        rigid = RigidPrim(prim_path=f"/World/Cube_{i}")
+        rigid.set_world_pose(
+            position=np.array([xy[0], xy[1], 0.527]),
+            orientation=np.array([np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]))
+        rigid.set_linear_velocity(np.zeros(3))
+        rigid.set_angular_velocity(np.zeros(3))
+    print(f"[Cube] {len(placed)}개 큐브를 무작위로 재배치")
+    return True

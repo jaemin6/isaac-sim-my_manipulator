@@ -160,7 +160,10 @@ def randomize_scene(world, cube_prims):
         y = np.random.uniform(*TABLE_Y)
         cube_obj = world.scene.get_object(f"cube_{color_name}")
         if cube_obj is not None:
-            cube_obj.set_world_pose(position=np.array([x, y, TABLE_Z]))
+            yaw = np.random.uniform(-np.pi, np.pi)
+            cube_obj.set_world_pose(
+                position=np.array([x, y, TABLE_Z]),
+                orientation=np.array([np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]))
 
     # 카메라 위치 랜덤화
     cam_x = np.random.uniform(0.3, 0.8)

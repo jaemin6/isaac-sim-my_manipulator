@@ -1,19 +1,27 @@
 # controllers/vision_control.py
 """
-Phase 3: Vision-based Control v15
+Phase 3: Vision-based Control v16
 
 파이프라인:
   /World/TopCamera (RGB + Depth)
     → YOLO bbox
-    → bbox 안의 depth를 월드 좌표로 변환, 큐브 윗면 중심 계산
-    → Lula IK로 그리퍼 중심을 큐브 중심에 정렬 → 수직 하강 → 파지
+    → bbox 안의 depth를 월드 좌표로 변환, 큐브 윗면의 중심과 회전각 계산
+    → 손가락이 들어갈 자리가 빈 방향으로 손목을 돌려 수직 하강 → 파지
+    → 손가락 벌어진 폭으로 파지 성공 판정
 
+시뮬레이터 정답 좌표는 오차 로그(_log_errors)에만 쓰고 제어에는 쓰지 않는다.
+(attach용 FixedJoint를 만들 때 cube_utils가 읽는 것은 시뮬레이션 장치의 일부)
+
+[v16]
+  - 정답 좌표 대체(gt_fallback) 제거: 못 찾으면 재촬영, 그래도 없으면 실패
+  - 회전된 큐브 파지, 놓을 때는 월드 축에 맞춰 반듯하게 정렬
 [v15]
   - 카메라 내/외부 파라미터를 USD 카메라 프림에서 직접 읽는다 (축 부호 하드코딩 제거)
   - 경험식 관절각 대신 IK 사용
   - attach는 cube_utils.attach_cube_to_ee() 하나로 통일
 """
 
+import cv2
 import numpy as np
 import time
 from ultralytics import YOLO
@@ -27,7 +35,7 @@ from omni.isaac.core.utils.stage import get_current_stage
 from cube_utils import (
     attach_cube_to_ee,
     detach_cube,
-    get_cube_position,
+    get_cube_pose,
     get_grasp_center,
 )
 from franka_ik import (
@@ -65,10 +73,17 @@ COLOR_ORDER     = ['red', 'green', 'blue', 'yellow']
 
 # ── 감지 검증 ─────────────────────────────────────────────────────────
 TOP_FACE_BAND  = 0.008           # 최고점에서 이 두께 안의 픽셀을 윗면으로 본다
-FACE_SIZE      = (0.035, 0.075)  # 윗면으로 인정할 XY 크기 (한 변 0.05m)
+FACE_SIZE      = (0.040, 0.060)  # 윗면으로 인정할 변 길이 (실제 0.05m)
+SAME_CUBE_DIST = 0.03            # 이보다 가까운 두 감지는 같은 큐브로 본다
+DETECT_SHOTS   = 3               # 못 찾았을 때 최대 촬영 횟수
 TOP_Z_TOL      = 0.012
 
 # ── 동작 ──────────────────────────────────────────────────────────────
+FINGER_SQUEEZE       = 0.0             # 파지 확인용: 끝까지 닫아 본다
+GRASP_WIDTH          = (0.040, 0.060)  # 큐브를 쥐었을 때 두 손가락 사이 폭
+# 큐브 옆에서 손가락이 차지하는 영역 (그리퍼 중심 기준, 여닫는 축 / 직교 축)
+FINGER_ZONE_ALONG    = (0.035, 0.070)
+FINGER_ZONE_ACROSS   = 0.015
 PLACE_CLEARANCE      = 0.002
 MAX_RETRY            = 3
 GRIPPER_FRAMES       = 40
@@ -76,6 +91,21 @@ PLACE_SETTLE_FRAMES  = 30
 SETTLE_TOL_RAD       = 0.005
 SETTLE_MAX_FRAMES    = 90
 POINTCLOUD_EVERY     = 30
+
+
+def square_yaw(a):
+    """정사각형은 90도마다 같으므로 [-45, 45)도로 접는다."""
+    return float((a + np.pi / 4) % (np.pi / 2) - np.pi / 4)
+
+
+def rot_z(a):
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def top_pixel_size(depth, fx):
+    """해당 거리에서 픽셀 하나의 실제 크기 (m)"""
+    return depth / fx
 
 
 # ====================================================================== #
@@ -100,7 +130,10 @@ class VisionController:
         self.abort_requested    = False
         self._retry_count       = 0
         self._traj              = None
-        self._cube_offset       = np.zeros(3)
+        self._cube_offset       = np.zeros(3)   # 그리퍼 좌표계에서 본 큐브 위치
+        self._grasp_target      = None
+        self._grasp_yaw         = 0.0
+        self._keep_out          = None
         self._external_command  = None
         self._external_target   = None
 
@@ -108,8 +141,8 @@ class VisionController:
             'grasp_times':      [],
             'place_times':      [],
             'detection_errors': [],
-            'depth_used':       0,
-            'gt_fallback':      0,
+            'yaw_errors':       [],
+            'missed_shots':     0,
         }
 
         self.yolo_model  = YOLO(YOLO_MODEL_PATH)
@@ -123,7 +156,7 @@ class VisionController:
         self._pc_frame_count = 0
         self._init_ros2_comms()
 
-        print("[VisionController v15]")
+        print("[VisionController v16]")
         print(f"  Camera: fx={self.fx:.1f}, fy={self.fy:.1f}, pos={self._cam_pos.round(3)}")
         print(f"  ROS2 = {'✅' if self.ros2_bridge.get('enabled') else '⚠️'}")
 
@@ -172,19 +205,23 @@ class VisionController:
         self._external_target = pos
 
     def _publish_cube_detections(self, detected):
+        """항상 4칸(색 순서)으로 퍼블리시. 못 본 큐브는 NaN으로 채운다."""
         if not self.ros2_bridge.get('enabled'):
             return
         try:
             from geometry_msgs.msg import PoseArray, Pose
+            by_index = {c['index']: c for c in detected}
             msg = PoseArray()
             msg.header.frame_id = "world"
-            for cube in detected:
-                p = cube['position']
+            for i in range(len(COLOR_ORDER)):
                 pose = Pose()
-                pose.position.x = float(p[0])
-                pose.position.y = float(p[1])
-                pose.position.z = float(p[2])
-                pose.orientation.w = 1.0
+                if i in by_index:
+                    p, yaw = by_index[i]['position'], by_index[i]['yaw']
+                    pose.orientation.z = float(np.sin(yaw / 2))
+                    pose.orientation.w = float(np.cos(yaw / 2))
+                else:
+                    p = (np.nan, np.nan, np.nan)
+                pose.position.x, pose.position.y, pose.position.z = map(float, p)
                 msg.poses.append(pose)
             self._ros2_pub['cube_detections'].publish(msg)
         except Exception as e:
@@ -353,8 +390,8 @@ class VisionController:
 
     def _locate_cube(self, box_xyxy, depth):
         """
-        bbox 안에서 큐브 윗면을 찾아 큐브 중심의 월드 좌표를 반환.
-        큐브로 볼 수 없는 영역(로봇, 그림자 등)이면 None.
+        bbox 안에서 큐브 윗면을 찾아 (큐브 중심 월드 좌표, yaw)를 반환.
+        yaw는 정사각형이라 [-45, 45)도 범위. 큐브가 아닌 영역이면 None.
         """
         x1, y1, x2, y2 = box_xyxy
         x1, y1 = max(int(x1) - 3, 0), max(int(y1) - 3, 0)
@@ -364,9 +401,8 @@ class VisionController:
         valid  = np.isfinite(dd) & (dd > 0)
         if not valid.any():
             return None
-        pts   = self._pixels_to_world(uu[valid], vv[valid], dd[valid])
-        top_z = np.percentile(pts[:, 2], 95)
-        face  = pts[np.abs(pts[:, 2] - top_z) < TOP_FACE_BAND]
+        pts   = self._pixels_to_world(uu, vv, np.where(valid, dd, 100.0))
+        top_z = np.percentile(pts[valid][:, 2], 95)
 
         # 윗면 높이는 테이블 위 n층(1~4)이어야 한다
         layer = round((top_z - TABLE_TOP_Z) / CUBE_SCALE)
@@ -374,71 +410,103 @@ class VisionController:
             return None
         if abs(top_z - (TABLE_TOP_Z + layer * CUBE_SCALE)) > TOP_Z_TOL:
             return None
-        lo, hi = face[:, :2].min(axis=0), face[:, :2].max(axis=0)
-        if np.any(hi - lo < FACE_SIZE[0]) or np.any(hi - lo > FACE_SIZE[1]):
+
+        # 옆 큐브의 일부가 bbox에 들어와도 가장 큰 덩어리만 사용
+        mask = (np.abs(pts[:, :, 2] - top_z) < TOP_FACE_BAND).astype(np.uint8)
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=4)
+        if n < 2:
             return None
-        center = (lo + hi) / 2.0
-        return np.array([center[0], center[1], top_z - CUBE_HALF])
+        face = pts[labels == 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])]
+
+        # mm 단위로 변환해 최소 외접 사각형을 구한다
+        (cx, cy), size, angle = cv2.minAreaRect((face[:, :2] * 1000).astype(np.float32))
+        side = np.array(size) / 1000 + top_pixel_size(self._cam_pos[2] - top_z, self.fx)
+        if side.min() < FACE_SIZE[0] or side.max() > FACE_SIZE[1]:
+            return None
+        return np.array([cx / 1000, cy / 1000, top_z - CUBE_HALF]), square_yaw(np.radians(angle))
+
+    def _finger_zone_blocked(self, pos, yaw, depth):
+        """yaw로 잡을 때 손가락이 내려갈 자리에 다른 물체가 있는지 depth로 확인"""
+        # 주변만 잘라서 계산
+        h, w  = depth.shape
+        rel   = self._cam_rot.T @ (pos - self._cam_pos)
+        u0    = self.cx + self.fx * rel[0] / -rel[2]
+        v0    = self.cy - self.fy * rel[1] / -rel[2]
+        vv, uu = np.mgrid[max(int(v0) - 80, 0):min(int(v0) + 80, h),
+                          max(int(u0) - 80, 0):min(int(u0) + 80, w)]
+        dd    = depth[vv, uu]
+        valid = np.isfinite(dd) & (dd > 0)
+        d     = self._pixels_to_world(uu[valid], vv[valid], dd[valid]) - pos
+        along  = np.abs(-np.sin(yaw) * d[:, 0] + np.cos(yaw) * d[:, 1])
+        across = np.abs(np.cos(yaw) * d[:, 0] + np.sin(yaw) * d[:, 1])
+        hit = ((along > FINGER_ZONE_ALONG[0]) & (along < FINGER_ZONE_ALONG[1])
+               & (across < FINGER_ZONE_ACROSS) & (d[:, 2] > -CUBE_HALF + 0.015))
+        return np.count_nonzero(hit) > 5
 
     def detect_cubes_from_camera(self, exclude_cubes=None):
+        """카메라만으로 큐브를 찾는다. 못 찾은 큐브는 결과에 없다."""
         rgb, depth = self._get_frames()
-        best = {}
+        candidates = []
         if rgb is not None:
             results = self.yolo_model(rgb[:, :, ::-1], conf=0.25, iou=0.3, verbose=False)
             for box in (b for r in results for b in r.boxes):
-                cls_id, conf = int(box.cls), float(box.conf)
-                if cls_id >= len(COLOR_ORDER):
-                    continue
-                if cls_id in best and best[cls_id]['conf'] >= conf:
-                    continue
-                xyxy = box.xyxy[0].tolist()
-                pos  = self._locate_cube(xyxy, depth)
-                if pos is None:
-                    continue
-                best[cls_id] = {
-                    'color': COLOR_ORDER[cls_id], 'index': cls_id,
-                    'position': pos, 'conf': conf, 'method': 'yolo_depth',
-                    'pixel_pos': (int((xyxy[0] + xyxy[2]) / 2),
-                                  int((xyxy[1] + xyxy[3]) / 2)),
-                }
+                cls_id = int(box.cls)
+                xyxy   = box.xyxy[0].tolist()
+                found  = self._locate_cube(xyxy, depth) if cls_id < len(COLOR_ORDER) else None
+                if found is not None:
+                    candidates.append({
+                        'color': COLOR_ORDER[cls_id], 'index': cls_id,
+                        'position': found[0], 'yaw': found[1], 'conf': float(box.conf),
+                        'pixel_pos': (int((xyxy[0] + xyxy[2]) / 2),
+                                      int((xyxy[1] + xyxy[3]) / 2)),
+                    })
 
+        # 신뢰도 순으로 색 하나에 큐브 하나, 큐브 하나에 색 하나만 배정
         detected = []
-        for i, color in enumerate(COLOR_ORDER):
-            gt = get_cube_position(i)
-            if i in best:
-                cube = best[i]
-                # 정답 좌표는 오차 표시용으로만 쓴다
-                cube['detection_error'] = (
-                    float(np.linalg.norm(cube['position'] - gt)) if gt is not None else 0.0)
-                self.performance['depth_used'] += 1
-            elif gt is not None:
-                cube = {'color': color, 'index': i, 'position': gt, 'conf': 0.0,
-                        'method': 'gt_fallback', 'pixel_pos': None, 'detection_error': 0.0}
-                self.performance['gt_fallback'] += 1
-            else:
-                continue
-            detected.append(cube)
+        for c in sorted(candidates, key=lambda c: -c['conf']):
+            if all(c['index'] != d['index'] and
+                   np.linalg.norm(c['position'] - d['position']) > SAME_CUBE_DIST
+                   for d in detected):
+                c['blocked'] = [y for y in (c['yaw'], c['yaw'] + np.pi / 2)
+                                if self._finger_zone_blocked(c['position'], y, depth)]
+                detected.append(c)
+        detected.sort(key=lambda c: c['index'])
 
-        print(f"[Vision] YOLO 감지 {len(best)}개 / GT 대체 {len(detected) - len(best)}개")
-        for cube in detected:
-            p = cube['position']
-            print(f"  {cube['color']} (Cube_{cube['index']}): Pixel={cube['pixel_pos']} | "
-                  f"Pos=({p[0]:.3f},{p[1]:.3f},{p[2]:.3f}) | [{cube['method']}] "
-                  f"conf={cube['conf']:.2f} Err={cube['detection_error']*1000:.1f}mm")
-
-        # 마커 색이 인덱스 순서로 정해지므로 제외 전 전체 목록을 퍼블리시
+        print(f"[Vision] 감지 {len(detected)}/{len(COLOR_ORDER)}개")
+        self._log_errors(detected)
         self._publish_cube_detections(detected)
-        return [c for c in detected if c['index'] not in (exclude_cubes or ())]
+
+        def allowed(c):
+            if c['index'] in (exclude_cubes or ()):
+                return False
+            # 이미 쌓은 탑은 다른 색으로 오인되더라도 건드리지 않는다
+            return (self._keep_out is None or
+                    np.linalg.norm(c['position'][:2] - self._keep_out) > 0.06)
+        return [c for c in detected if allowed(c)]
+
+    def _log_errors(self, detected):
+        """[평가 전용] 시뮬레이터 정답과 비교해 오차를 출력한다. 제어에는 쓰지 않는다."""
+        for c in detected:
+            p, err = c['position'], ""
+            pose = get_cube_pose(c['index'])
+            if pose is not None:
+                c['detection_error'] = float(np.linalg.norm(p - pose[0]))
+                c['yaw_error'] = abs(square_yaw(c['yaw'] - pose[1]))
+                err = (f" | 오차 {c['detection_error']*1000:.1f}mm"
+                       f" {np.degrees(c['yaw_error']):.1f}°")
+            print(f"  {c['color']} (Cube_{c['index']}): Pixel={c['pixel_pos']} | "
+                  f"Pos=({p[0]:.3f},{p[1]:.3f},{p[2]:.3f}) "
+                  f"yaw={np.degrees(c['yaw']):.0f}° conf={c['conf']:.2f}{err}")
 
     def calibrate_homography(self):
         """
-        좌표 변환 점검. 카메라 파라미터는 USD에서 정확히 읽으므로 보정할 값은 없고,
-        비전 좌표와 정답 좌표의 오차만 확인한다.
+        [평가 전용] 좌표 변환 점검. 카메라 파라미터는 USD에서 정확히 읽으므로 보정할
+        값은 없고, 비전 좌표와 정답 좌표의 오차만 확인한다.
         """
         print("\n[Calibration] 비전 좌표 점검")
         self._load_camera_params()
-        cubes = [c for c in self.detect_cubes_from_camera() if c['method'] == 'yolo_depth']
-        ok = bool(cubes) and max(c['detection_error'] for c in cubes) < 0.01
+        cubes = self.detect_cubes_from_camera()
+        ok = bool(cubes) and max(c.get('detection_error', 0.0) for c in cubes) < 0.01
         self._publish_stack_status("calibrated" if ok else "calibration_failed")
         return ok
 
@@ -448,6 +516,9 @@ class VisionController:
 
     def _arm_joints(self):
         return np.asarray(self.franka.get_joint_positions(), dtype=float)[:7]
+
+    def _finger_width(self):
+        return float(np.sum(self.franka.get_joint_positions()[7:9]))
 
     def _command(self, q_arm, finger):
         self.controller.apply_action(ArticulationAction(with_fingers(q_arm, finger)))
@@ -530,37 +601,62 @@ class VisionController:
     #  Grasp / Place
     # ------------------------------------------------------------------ #
 
-    def auto_grasp(self, cube_index=None, exclude_cubes=None):
+    def auto_grasp(self, cube_index=None, exclude_cubes=None, keep_out=None):
+        """
+        exclude_cubes: 대상에서 뺄 큐브 인덱스
+        keep_out     : 이 XY 근처의 큐브는 집지 않는다 (이미 쌓은 탑)
+        """
         if self.state != STATE_IDLE or self.cube_attached:
             print("[Vision] 이미 동작 중이거나 큐브를 들고 있음")
             return False
         print("\n[Phase 3: Vision] Starting grasp...")
         self._retry_count = 0
+        self._keep_out    = None if keep_out is None else np.asarray(keep_out, dtype=float)
         self.start_time   = time.time()
         return self._start_grasp(cube_index, exclude_cubes)
 
     def _start_grasp(self, cube_index=None, exclude_cubes=None):
         """감지 → IK 경로 계산 → 동작 시작"""
         self._move_home()
-        cubes = self.detect_cubes_from_camera(exclude_cubes=exclude_cubes)
-        if cube_index is not None:
-            cubes = [c for c in cubes if c['index'] == cube_index]
+        for shot in range(DETECT_SHOTS):
+            cubes = self.detect_cubes_from_camera(exclude_cubes=exclude_cubes)
+            if cube_index is not None:
+                cubes = [c for c in cubes if c['index'] == cube_index]
+            if cubes:
+                break
+            self.performance['missed_shots'] += 1
+            print(f"[Vision] 대상 큐브가 안 보임 (촬영 {shot + 1}/{DETECT_SHOTS})")
         if not cubes:
             print("[Vision] ❌ 대상 큐브 없음")
             return False
 
-        target = cubes[0]
-        pos    = target['position']
-        plan   = self.ik.plan_reach(self._arm_joints(), pos)
+        # 손가락 자리가 비어 있는 큐브부터, 앞의 것이 불가능하면 다음 것으로
+        cubes.sort(key=lambda c: len(c['blocked']))
+        plan = None
+        for target in cubes:
+            pos  = target['position']
+            yaws = self.ik.rank_square_yaws(pos, target['yaw'])
+            free = [y for y in yaws if not any(
+                abs(np.sin(y - b)) < 1e-3 for b in target['blocked'])]
+            plan = self.ik.plan_reach(self._arm_joints(), pos, free) if free else None
+            if plan is not None:
+                break
+            reason = "도달 불가" if free or not yaws else "양쪽 모두 손가락 자리 없음"
+            print(f"[Vision] {target['color']} 건너뜀: {reason}")
         if plan is None:
-            print(f"[Vision] ❌ IK 해 없음: {pos.round(3)}")
+            print("[Vision] ❌ 집을 수 있는 큐브 없음")
             return False
 
         self.current_cube_index = target['index']
-        self.performance['detection_errors'].append(target['detection_error'])
-        print(f"[Vision] Target: {target['color']} (Cube_{target['index']}) {pos.round(3)}")
+        self._transit, self._down_path, self._grasp_yaw = plan
+        self._grasp_target = pos
+        if 'detection_error' in target:
+            self.performance['detection_errors'].append(target['detection_error'])
+            self.performance['yaw_errors'].append(target['yaw_error'])
+        print(f"[Vision] Target: {target['color']} (Cube_{target['index']}) {pos.round(3)} "
+              f"큐브 yaw={np.degrees(target['yaw']):.0f}° "
+              f"그리퍼 yaw={np.degrees(self._grasp_yaw):.0f}°")
 
-        self._transit, self._down_path = plan
         self._publish_stack_status(f"grasping_cube_{self.current_cube_index}")
         self._enter(STATE_OPEN_GRIPPER)
         return True
@@ -572,15 +668,20 @@ class VisionController:
         print("\n[Vision] Starting place...")
         target_z = TABLE_TOP_Z + CUBE_SCALE * (stack_index + 0.5) + PLACE_CLEARANCE
         cube_goal = np.array([target_pos[0], target_pos[1], target_z])
-        # 파지 때 생긴 그리퍼-큐브 오프셋을 보정해 큐브가 정확히 목표에 오게 한다
-        plan = self.ik.plan_reach(
-            self._arm_joints(), cube_goal - self._cube_offset, down_steps=150)
+        # 그리퍼 yaw를 90도 단위로 놓으면 큐브도 월드 축에 맞춰진다.
+        # 파지 때 생긴 그리퍼-큐브 오프셋도 보정한다.
+        plan = None
+        for yaw in self.ik.rank_square_yaws(cube_goal, 0.0):
+            goal = cube_goal - rot_z(yaw) @ self._cube_offset
+            plan = self.ik.plan_reach(self._arm_joints(), goal, [yaw], down_steps=150)
+            if plan is not None:
+                break
         if plan is None:
             print(f"[Vision] ❌ IK 해 없음: {cube_goal.round(3)}")
             return False
         print(f"[Vision] Stack={stack_index} | 목표={cube_goal.round(3)}")
 
-        transit, self._down_path = plan
+        transit, self._down_path, _ = plan
         self._publish_stack_status(f"placing_layer_{stack_index}")
         self.start_time = time.time()
         self._enter(STATE_PLACE_HOVER, transit)
@@ -626,15 +727,21 @@ class VisionController:
                 self._enter(STATE_CLOSE_GRIPPER)
 
         elif self.state == STATE_CLOSE_GRIPPER:
-            self._command(self._down_path[-1], FINGER_CLOSED)
+            self._command(self._down_path[-1], FINGER_SQUEEZE)
             self.step_count += 1
             if self.step_count >= GRIPPER_FRAMES:
+                width = self._finger_width()
+                if not GRASP_WIDTH[0] < width < GRASP_WIDTH[1]:
+                    print(f"[Vision] 손가락 폭 {width*1000:.0f}mm → 큐브를 쥐지 못함")
+                    self._on_grasp_failed()
+                    return
                 if not attach_cube_to_ee(self.current_cube_index):
                     self._on_grasp_failed()
                     return
                 self.cube_attached = True
-                self._cube_offset  = (get_cube_position(self.current_cube_index)
-                                      - get_grasp_center())
+                # 여닫는 축으로는 손가락이 큐브를 중앙에 맞추므로 0
+                offset = rot_z(self._grasp_yaw).T @ (self._grasp_target - get_grasp_center())
+                self._cube_offset = np.array([offset[0], 0.0, offset[2]])
                 self._enter(STATE_LIFT, self._down_path[::-1])
 
         elif self.state == STATE_LIFT:
@@ -684,8 +791,7 @@ class VisionController:
         perf = self.performance
         s = {'total_grasps': len(perf['grasp_times']),
              'total_places': len(perf['place_times']),
-             'depth_used':   perf['depth_used'],
-             'gt_fallback':  perf['gt_fallback']}
+             'missed_shots': perf['missed_shots']}
         if perf['grasp_times']:
             s['avg_grasp_time'] = np.mean(perf['grasp_times'])
             s['std_grasp_time'] = np.std(perf['grasp_times'])
@@ -704,14 +810,15 @@ class VisionController:
         print(f"{'='*60}")
         print(f"Total Grasps : {s.get('total_grasps', 0)}")
         print(f"Total Places : {s.get('total_places', 0)}")
-        print(f"Vision 사용  : {s.get('depth_used', 0)}회")
-        print(f"GT Fallback  : {s.get('gt_fallback', 0)}회")
+        print(f"재촬영       : {s.get('missed_shots', 0)}회")
         if 'avg_grasp_time' in s:
             print(f"Grasp Time   : {s['avg_grasp_time']:.2f}s ± {s['std_grasp_time']:.2f}s")
         if 'avg_place_time' in s:
             print(f"Place Time   : {s['avg_place_time']:.2f}s ± {s['std_place_time']:.2f}s")
         if 'avg_detection_error' in s:
             print(f"Vision Error : {s['avg_detection_error']*1000:.2f}mm ± {s['std_detection_error']*1000:.2f}mm")
+        if self.performance['yaw_errors']:
+            print(f"Yaw Error    : {np.degrees(np.mean(self.performance['yaw_errors'])):.2f}°")
         print(f"Camera fx/fy : {self.fx:.1f} / {self.fy:.1f}")
         print(f"{'='*60}\n")
 

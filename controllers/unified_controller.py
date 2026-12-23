@@ -28,8 +28,8 @@ sys.path.insert(0, utils_dir)
 
 from controllers.joint_control import JointController
 from controllers.ik_control import IKController
-from controllers.vision_control import VisionController
-from cube_utils import get_all_cubes
+from controllers.vision_control import VisionController, COLOR_ORDER
+from cube_utils import get_all_cubes, shuffle_cubes
 
 
 STACK_TARGET_XY = (0.40, 0.00)  # 0.50에서는 4층 위로 팔이 닿지 않는다
@@ -79,6 +79,7 @@ class UnifiedController:
         print("  SPACE     : Auto-Grasp")
         print("  P         : Place")
         print("  M         : Multi-Cube Stacking Mode")
+        print("  N         : 큐브 무작위 재배치 (위치 + 회전)")
         print("  L         : Show Performance")
         print("  C         : Compare All Phases")
         print("")
@@ -161,6 +162,11 @@ class UnifiedController:
                     self.pending_action = 'multi'
                 else:
                     print(f"[Input] 이미 '{self.pending_action}' 실행 중, 무시됨")
+
+            elif event.input == carb.input.KeyboardInput.N:
+                if self.pending_action is None:
+                    print("[Input] N → 큐브 무작위 재배치 예약됨")
+                    self.pending_action = 'shuffle'
 
             elif event.input == carb.input.KeyboardInput.L:
                 self.show_performance()
@@ -255,12 +261,15 @@ class UnifiedController:
             print("[Phase 4] RL - 준비중")
 
     def execute_multi_cube(self):
-        cubes     = get_all_cubes()
-        if not cubes:
-            print("[Error] No cubes found!")
-            return
-
-        num_cubes = len(cubes)
+        # Phase 3은 색 목록만 알고 시작하며, 위치는 매번 카메라로 찾는다
+        if self.current_phase == 3:
+            num_cubes = len(COLOR_ORDER)
+        else:
+            cubes     = get_all_cubes()
+            num_cubes = len(cubes)
+            if not cubes:
+                print("[Error] No cubes found!")
+                return
         print(f"\n{'='*60}")
         print(f"STACKING MODE (Phase {self.current_phase})")
         print(f"Stacking {num_cubes} cubes at XY={STACK_TARGET_XY}")
@@ -276,6 +285,7 @@ class UnifiedController:
                 print("[Warning] Calibration failed. Trying anyway...")
 
         placed_cubes = set()
+        failed_cubes = set()
         layer        = 0
         self.phase3.abort_requested = False
 
@@ -299,11 +309,16 @@ class UnifiedController:
             elif self.current_phase == 2:
                 success = self.phase2.auto_grasp(cube_index=cubes[stack_i]['index'])
             elif self.current_phase == 3:
-                success = self.phase3.auto_grasp(exclude_cubes=placed_cubes)
+                success = self.phase3.auto_grasp(
+                    exclude_cubes=placed_cubes | failed_cubes,
+                    keep_out=STACK_TARGET_XY if layer > 0 else None)
             else:
                 print(f"[Phase {self.current_phase}] 준비중")
                 break
 
+            if not success and self.current_phase == 3:
+                print("[Stack] 집을 수 있는 큐브가 더 없음 → 종료")
+                break
             if not success:
                 print(f"[Warning] Grasp 시작 실패, 건너뜀")
                 continue
@@ -318,6 +333,7 @@ class UnifiedController:
 
                 if not self.phase3.cube_attached:
                     print(f"[Warning] Grasp 실패 (cube not attached)")
+                    failed_cubes.add(grabbed_index)
                     continue
 
                 print(f"[Stack] Cube_{grabbed_index} 집음")
@@ -421,6 +437,12 @@ class UnifiedController:
                 self.execute_place()
             elif action == 'multi':
                 self.execute_multi_cube()
+            elif action == 'shuffle':
+                if self.phase3.is_busy() or any(
+                        p.cube_attached for p in (self.phase1, self.phase2, self.phase3)):
+                    print("[Warning] 동작 중이거나 큐브를 들고 있어 재배치할 수 없음")
+                else:
+                    shuffle_cubes(keep_out_xy=STACK_TARGET_XY)
 
         if self.current_phase == 1:
             self.phase1.update()

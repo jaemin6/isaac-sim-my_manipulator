@@ -128,7 +128,7 @@ class IKController:
         if plan is None:
             self.current_cube_index = None
             return False
-        transit, down = plan
+        transit, down, _ = plan
         controller = self.franka.get_articulation_controller()
         
         print("[IK] Step 2/4: Moving above cube...")
@@ -202,7 +202,7 @@ class IKController:
         plan = self._plan(place_pos)
         if plan is None:
             return False
-        transit, down = plan
+        transit, down, _ = plan
         controller = self.franka.get_articulation_controller()
         
         print("[IK] Step 1/4: Moving to hover...")

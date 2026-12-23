@@ -149,6 +149,7 @@ class IsaacSimController(Node):
         # ── 상태 ─────────────────────────────────────────────────────
         self.stack_status   = "unknown"
         self.cube_positions = []
+        self.cube_orientations = []
         self.ee_trail       = []
         self.joint_states   = None
         self.camera_info    = None
@@ -176,10 +177,12 @@ class IsaacSimController(Node):
         self.joint_states = msg
 
     def _on_cube_det(self, msg):
+        # 칸 순서 = 색 순서. NaN이면 카메라가 못 본 큐브
         self.cube_positions = [
             (p.position.x, p.position.y, p.position.z)
             for p in msg.poses
         ]
+        self.cube_orientations = [p.orientation for p in msg.poses]
         self._publish_cube_markers()
 
     def _on_ee_pose(self, msg):
@@ -206,6 +209,14 @@ class IsaacSimController(Node):
         now = self.get_clock().now().to_msg()
 
         for i, pos in enumerate(self.cube_positions):
+            if np.isnan(pos[0]):
+                for ns, mid in (("cubes", i), ("cube_labels", i + 100)):
+                    gone = Marker()
+                    gone.header.frame_id = "world"
+                    gone.ns = ns; gone.id = mid
+                    gone.action = Marker.DELETE
+                    ma.markers.append(gone)
+                continue
             # 큐브 마커
             m = Marker()
             m.header.frame_id = "world"
@@ -215,7 +226,7 @@ class IsaacSimController(Node):
             m.pose.position.x = pos[0]
             m.pose.position.y = pos[1]
             m.pose.position.z = pos[2]
-            m.pose.orientation.w = 1.0
+            m.pose.orientation = self.cube_orientations[i]
             m.scale.x = m.scale.y = m.scale.z = 0.05
             c = CUBE_COLORS.get(i, (1.0,1.0,1.0,1.0))
             m.color.r, m.color.g, m.color.b, m.color.a = c
@@ -301,7 +312,7 @@ class IsaacSimController(Node):
             cam_str = f" | fx={k[0]:.0f} fy={k[4]:.0f}"
 
         print(f"\r[Dashboard] status={self.stack_status} | "
-              f"cubes={len(self.cube_positions)} | "
+              f"cubes={sum(not np.isnan(p[0]) for p in self.cube_positions)} | "
               f"EE_trail={len(self.ee_trail)} | "
               f"PC={self.pc_count} RGB={self.rgb_count}{cam_str} | "
               f"Target=({self.target_pos[0]:.2f},{self.target_pos[1]:.2f},{self.target_pos[2]:.2f})",

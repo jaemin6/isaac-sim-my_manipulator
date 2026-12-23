@@ -166,7 +166,7 @@ class JointController:
             return False
         
         print("[Phase 1] Moving to pre-grasp...")
-        transit, down = plan
+        transit, down, _ = plan
         self._run(transit, FINGER_OPEN)
         
         print("[Phase 1] Approaching...")
@@ -221,7 +221,7 @@ class JointController:
             return False
         
         print("[Phase 1] Moving to hover...")
-        transit, down = plan
+        transit, down, _ = plan
         self._run(transit, FINGER_CLOSED)
         
         print("[Phase 1] Lowering...")
