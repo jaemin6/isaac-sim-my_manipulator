@@ -24,7 +24,7 @@ import usdrt.Sdf
 
 
 # 마찰 계수 (정지, 운동). 접촉 시 두 재질의 평균이 적용된다.
-# Isaac 기본값은 정지 0.2 < 운동 1.0이라 쥔 물체가 서서히 흘러내린다.
+# Isaac 기본값(정지 0.2 < 운동 1.0)은 비현실적이라 직접 지정한다.
 CUBE_FRICTION       = (0.6, 0.5)   # 플라스틱
 FINGER_PAD_FRICTION = (1.0, 0.9)   # 고무 패드
 
@@ -43,6 +43,9 @@ def _bind_finger_pads():
 def setup_world():
     print("[Setup] Creating world...")
     world = World()
+    # PhysX stabilization은 느린 물체의 운동을 인위적으로 줄여, 쥔 큐브가 흘러내리거나
+    # 놓은 큐브가 기울어진 채 굳고 위 큐브가 미끄러진다. 마찰 파지에서는 반드시 끈다.
+    world.get_physics_context().enable_stablization(False)
 
     _add_lights()
 

@@ -66,6 +66,7 @@ CUBE_REST_Z    = TABLE_TOP_Z + CUBE_HALF   # 0.525m
 
 # ── 카메라 ────────────────────────────────────────────────────────────
 CAM_PRIM_PATH = "/World/TopCamera"   # sim/world.py에서 생성, ROS2와 공용
+TARGET_MARKER_PATH = "/World/TargetMarker"
 CAM_RES_W     = 1024
 CAM_RES_H     = 768
 
@@ -79,6 +80,7 @@ FACE_SIZE      = (0.040, 0.060)  # 윗면으로 인정할 변 길이 (실제 0.0
 SAME_CUBE_DIST = 0.03            # 이보다 가까운 두 감지는 같은 큐브로 본다
 DETECT_SHOTS   = 3               # 못 찾았을 때 최대 촬영 횟수
 TOP_Z_TOL      = 0.012
+CHECK_RADIUS   = 0.015           # 놓은 뒤 확인할 점의 거리 → 약 10mm 넘게 밀리면 실패
 
 # ── 동작 ──────────────────────────────────────────────────────────────
 FINGER_SQUEEZE       = 0.0             # 끝까지 닫으라고 명령 → 큐브에 막혀 쥐는 힘이 된다
@@ -376,9 +378,17 @@ class VisionController:
         self._ensure_camera_ready()
         if not self.timeline.is_playing():
             self.timeline.play()
+        # 목표 표시 구슬이 스택 위에 떠 있으면 큐브 높이로 잘못 재므로 촬영 중 숨긴다
+        marker = get_current_stage().GetPrimAtPath(TARGET_MARKER_PATH)
+        marker = UsdGeom.Imageable(marker) if marker.IsValid() else None
+        if marker:
+            marker.MakeInvisible()
         for _ in range(5):
             self.world.step(render=True)
-        return self._read_annotators()
+        frames = self._read_annotators()
+        if marker:
+            marker.MakeVisible()
+        return frames
 
     def _publish_pointcloud_periodic(self):
         """RViz2용 포인트클라우드를 일정 주기로 퍼블리시"""
@@ -499,19 +509,25 @@ class VisionController:
         return self._check_top(xy, TABLE_TOP_Z + layers * CUBE_SCALE)
 
     def _check_top(self, xy, top_z):
+        """
+        xy 주변 네 점의 높이가 모두 top_z인지 확인.
+        큐브 중심에서 CHECK_RADIUS만큼 떨어진 점을 재므로 옆으로 밀린 것도 걸러진다.
+        """
         _, depth = self._get_frames()
         if depth is None:
             return False
-        rel = self._cam_rot.T @ (np.array([xy[0], xy[1], top_z]) - self._cam_pos)
-        u   = int(self.cx + self.fx * rel[0] / -rel[2])
-        v   = int(self.cy - self.fy * rel[1] / -rel[2])
-        if not (5 <= u < CAM_RES_W - 5 and 5 <= v < CAM_RES_H - 5):
-            print("[Vision] 확인할 위치가 카메라 밖")
-            return False
-        measured = self._cam_pos[2] - float(np.median(depth[v-5:v+6, u-5:u+6]))
-        ok = abs(measured - top_z) < TOP_Z_TOL
-        print(f"[Vision] 높이 확인: 측정 {measured:.3f}m / 기대 {top_z:.3f}m "
-              f"{'✅' if ok else '❌'}")
+        r, heights = CHECK_RADIUS, []
+        for dx, dy in ((r, r), (r, -r), (-r, r), (-r, -r)):
+            rel = self._cam_rot.T @ (np.array([xy[0] + dx, xy[1] + dy, top_z]) - self._cam_pos)
+            u   = int(self.cx + self.fx * rel[0] / -rel[2])
+            v   = int(self.cy - self.fy * rel[1] / -rel[2])
+            if not (1 <= u < CAM_RES_W - 1 and 1 <= v < CAM_RES_H - 1):
+                print("[Vision] 확인할 위치가 카메라 밖")
+                return False
+            heights.append(self._cam_pos[2] - float(np.median(depth[v-1:v+2, u-1:u+2])))
+        ok = all(abs(h - top_z) < TOP_Z_TOL for h in heights)
+        print(f"[Vision] 높이 확인: 측정 {min(heights):.3f}~{max(heights):.3f}m / "
+              f"기대 {top_z:.3f}m {'✅' if ok else '❌'}")
         return ok
 
     def _log_errors(self, detected):
