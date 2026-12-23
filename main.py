@@ -49,7 +49,17 @@ def main():
 
     # world 생성 시 ROS2 Bridge가 정상적으로 초기화되는지 확인
     try:
-        world, franka, ros2_bridge = setup_world()
+        # setup_world의 반환값을 확인합니다.
+        result = setup_world()
+        world, franka = result[0], result[1]
+        
+        # [체크] 세 번째 인자가 객체인지 딕셔너리인지 확인
+        raw_camera = result[2]
+        if isinstance(raw_camera, dict) and 'camera' in raw_camera:
+            camera = raw_camera['camera'] # 딕셔너리라면 내부 객체 추출
+        else:
+            camera = raw_camera # 객체라면 그대로 사용
+            
     except Exception as e:
         print(f"[Setup Error] World 설정 중 오류 발생: {e}")
         return
@@ -63,7 +73,7 @@ def main():
     for _ in range(60):
         world.step(render=True)
 
-    controller = UnifiedController(franka, world, ros2_bridge)
+    controller = UnifiedController(franka, world, camera)
     app = omni.kit.app.get_app()
 
     print("\n[Ready] Press 1/2/3/4 to select phase")

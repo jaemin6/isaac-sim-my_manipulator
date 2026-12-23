@@ -89,8 +89,8 @@ class SimulationCamera:
         카메라가 위에서 아래를 내려다보는 경우를 올바르게 처리
         """
         # 카메라 intrinsics
-        fx = self.resolution[0] / 2.0
-        fy = self.resolution[1] / 2.0
+        fx = 586.4
+        fy = 586.4
         cx = self.resolution[0] / 2.0
         cy = self.resolution[1] / 2.0
         
@@ -99,46 +99,18 @@ class SimulationCamera:
         x_cam = (u - cx) * depth / fx
         y_cam = (v - cy) * depth / fy
         z_cam = depth
+        p_cam = np.array([x_cam, y_cam, z_cam])
         
-        point_cam = np.array([x_cam, y_cam, z_cam])
-        
-        # 카메라 위치
-        cam_pos = np.array(self.position)
-        
-        if self.look_at:
-            look_at_pos = np.array(self.look_at)
-            
-            # 카메라 방향 벡터 (Z축 - forward)
-            forward = look_at_pos - cam_pos
-            forward = forward / np.linalg.norm(forward)
-            
-            # 월드 좌표계의 up vector
-            world_up = np.array([0, 0, 1])
-            
-            # Right vector (X축)
-            right = np.cross(world_up, forward)
-            if np.linalg.norm(right) < 1e-6:
-                # forward와 world_up이 평행한 경우
-                right = np.array([1, 0, 0])
-            else:
-                right = right / np.linalg.norm(right)
-            
-            # Up vector (Y축) - 카메라 좌표계
-            up = np.cross(forward, right)
-            up = up / np.linalg.norm(up)
-            
-            # 회전 행렬 구성: [right, up, forward]
-            # 각 열이 카메라 좌표계의 축을 월드 좌표계로 변환
-            R = np.column_stack([right, up, forward])
-            
-            # 카메라 좌표계 → 월드 좌표계
-            point_world = cam_pos + R @ point_cam
-        else:
-            # look_at이 없으면 단순 변환
-            point_world = cam_pos + point_cam
-        
-        return point_world
+        cam_pos, cam_quat = self.get_camera_pose() # (w, x, y, z) 순서 확인 필요
 
+        # 3. 회전 행렬 적용 (카메라가 기울어져 있어도 정확한 월드 좌표를 뽑아냄)
+        from omni.isaac.core.utils.rotations import quat_to_rot_matrix
+        R = quat_to_rot_matrix(cam_quat)
+        
+        # 최종 월드 좌표 = 카메라 위치 + (카메라 회전 * 카메라 좌표계 포인트)
+        point_world = cam_pos + R @ p_cam
+        return point_world
+        
 
 class RobotMountedCamera:
     """로봇 End-Effector에 부착된 카메라"""

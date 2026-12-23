@@ -47,7 +47,7 @@ def setup_world():
     cube_positions = [
         [0.40,  0.25, 0.526],
         [0.40, -0.25, 0.526],
-        [0.55,  0.18, 0.526],
+        [0.55,  0.10, 0.526],
         [0.55, -0.18, 0.526],
     ]
     cube_colors = [
@@ -64,7 +64,8 @@ def setup_world():
             DynamicCuboid(
                 prim_path=f"/World/Cube_{i}", name=f"cube_{i}",
                 position=pos, scale=[0.05, 0.05, 0.05],
-                mass=1.0, color=np.array(color)
+                mass=0.1,  # 1.0 → 0.1 (가벼워서 테이블 위에 안정적으로 놓임)
+                color=np.array(color)
             )
         )
         print(f"  Cube_{i} ({color_names[i]}): "
@@ -81,9 +82,9 @@ def setup_world():
         np.array([0.0, -1.5, 0.0, -2.5, 0.0, 1.5, 0.7, 0.04, 0.04])
     )
 
-    # 안정화
-    print("[Setup] Stabilizing (120 frames)...")
-    for _ in range(120):
+    # 안정화 (큐브가 테이블 위에 완전히 안착할 때까지)
+    print("[Setup] Stabilizing (200 frames)...")
+    for _ in range(200):  # 120 → 200
         world.step(render=True)
 
     # ROS2 Bridge (안정화 후 초기화)
@@ -106,11 +107,7 @@ def _create_camera_prim():
     cam_prim = UsdGeom.Camera(stage.DefinePrim(cam_path, "Camera"))
     xform_api = UsdGeom.XformCommonAPI(cam_prim)
 
-    # 테이블 바로 위에서 수직으로 내려다보기
-    # 위치: 테이블 중앙(0.5, 0, 0) 위 1.5m
     xform_api.SetTranslate(Gf.Vec3d(0.5, 0.0, 1.5))
-    # Isaac Sim에서 카메라는 기본적으로 -Z를 바라봄
-    # X축 -90도 = 아래를 바라봄
     xform_api.SetRotate((-90, 0, 0), UsdGeom.XformCommonAPI.RotationOrderXYZ)
 
     cam_prim.GetHorizontalApertureAttr().Set(20.955)
@@ -198,7 +195,6 @@ def _create_joint_state_tf_graph(og):
                     ("PublishJoints.inputs:targetPrim", ["/World/Franka"]),
                     ("PublishTF.inputs:topicName",      "/tf"),
                     ("PublishTF.inputs:targetPrims",    ["/World/Franka"]),
-                    # parentPrim 미설정 → Isaac Sim이 자동으로 "World" 프레임 사용
                 ],
             },
         )
@@ -216,7 +212,6 @@ def _create_camera_graph(og):
     try:
         import omni.replicator.core as rep
 
-        # 별도 렌더 프로덕트 생성 (뷰포트 0 건드리지 않음)
         render_product = rep.create.render_product(
             "/World/TopCamera",
             resolution=(1024, 768)

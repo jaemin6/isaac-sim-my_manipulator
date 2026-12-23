@@ -40,10 +40,13 @@ CUBE_HEIGHT     = 0.05
 class UnifiedController:
     """모든 Phase를 통합한 컨트롤러"""
 
-    def __init__(self, franka, world, ros2_bridge=None):
-        self.franka      = franka
-        self.world       = world
-        self.ros2_bridge = ros2_bridge or {'enabled': False}
+    def __init__(self, franka, world, camera=None):
+        self.franka = franka
+        self.world  = world
+        # camera 객체를 클래스 변수로 저장
+        self.camera = camera 
+
+        self.ros2_bridge = {'enabled': False}
 
         import omni.kit.app
         self.app = omni.kit.app.get_app()
@@ -51,8 +54,9 @@ class UnifiedController:
         self.phase1 = JointController(franka, world)
         self.phase2 = IKController(franka, world)
 
-        # [v12] ros2_bridge 전달
-        self.phase3 = VisionController(franka, world, self.ros2_bridge)
+        # 2. VisionController(phase3)를 생성할 때 camera를 넘겨줍니다.
+        # 기존에 ros2_bridge를 넣던 자리에 camera를 넣으세요.
+        self.phase3 = VisionController(franka, world, self.camera)
 
         self.phase3_calibrated = False
         self.current_phase     = 1
@@ -102,8 +106,8 @@ class UnifiedController:
             prim_path="/World/TargetMarker",
             name="target_marker",
             position=self.target_position,
-            radius=0.03,
-            color=np.array([0.0, 1.0, 0.0])
+            radius=0.01,
+            color=np.array([1.0, 0.5, 0.0])
         )
         self.world.scene.add(self.target_marker)
 

@@ -1,25 +1,11 @@
 # controllers/vision_control.py
 """
-Phase 3: Vision-based Control v13
+Phase 3: Vision-based Control v14
 
-[v13 변경사항]
-  1. Depth 카메라 개선
-     - CameraIntrinsics 클래스: fx/fy/cx/cy 명시적 관리
-     - GT 기반 자동 intrinsics 캘리브레이션 (sensor_w 역산)
-     - 5x5 패치 median depth 샘플링 (노이즈 감소)
-     - 캘리브레이션 후 Depth 정확도 재확인 출력
-
-  2. Point Cloud 퍼블리시 (PointCloud2 XYZRGB)
-     - /isaac/pointcloud → RViz2 3D 시각화
-     - 테이블 위 영역만 샘플링 (효율화)
-     - 4픽셀 서브샘플링으로 10fps 유지
-
-  3. 추가 ROS2 토픽
-     - /isaac/camera_info  → CameraInfo (내부 파라미터)
-     - /isaac/pointcloud   → PointCloud2 (XYZRGB)
-
-  4. 키보드 명령 확장 (/stack_command)
-     - start / stop / reset / status / calibrate
+[v14 변경사항]
+  - YOLO 기반 큐브 감지 (클래스별 최고 confidence 1개만 선택)
+  - _attach_cube_to_ee(): self.franka.end_effector로 EE pose 직접 읽기
+  - 중복 import / 중복 상수 제거
 """
 
 import numpy as np
@@ -27,15 +13,21 @@ import time
 import cv2
 import struct
 from ultralytics import YOLO
+from pxr import UsdPhysics, Gf
 import omni.kit.app
 import omni.timeline
 import omni.replicator.core as rep
 from omni.isaac.core.utils.types import ArticulationAction
+from omni.isaac.core.utils.stage import get_current_stage
 
 from cube_utils import (
-    attach_cube_to_ee,
     detach_cube,
     get_cube_position,
+    _np_to_gf_vec3f,
+    _rotation_matrix_to_quat,
+    _quat_wxyz_to_rotation_matrix,
+    _get_rigid_world_pose,
+    _reset_rigid_body_velocity,
 )
 
 # ── 상태 ──────────────────────────────────────────────────────────────
@@ -62,7 +54,7 @@ CUBE_REST_Z    = TABLE_TOP_Z + CUBE_HALF   # 0.525m
 DEPTH_TRUST_MM = 50.0
 
 # ── 카메라 파라미터 ───────────────────────────────────────────────────
-CAM_POSITION  = np.array([1.0, 0.0, 1.5])
+CAM_POSITION  = np.array([0.5, 0.0, 1.5])
 CAM_LOOK_AT   = np.array([0.5, 0.0, 0.0])
 CAM_RES_W     = 1024
 CAM_RES_H     = 768
@@ -72,10 +64,10 @@ CAM_FOCAL_LEN = 12.0
 HOME_POSE    = np.array([0.0, -1.2, 0.0, -1.2, 0.0, 1.6, 0.7, 0.04, 0.04])
 TRANSIT_POSE = np.array([0.0, -0.6, 0.0, -1.5, 0.0, 1.8, 0.8, 0.04, 0.04])
 
-# ── YOLO 모델
+# ── YOLO 모델 경로 ────────────────────────────────────────────────────
 YOLO_MODEL_PATH = "/home/jemini/isaac-sim/standalone_examples/my_manipulator/yolo/runs/cubes_v1/weights/best.pt"
 
-# ── 색상 범위 (HSV) ───────────────────────────────────────────────────
+# ── 색상 순서 + HSV 범위 ──────────────────────────────────────────────
 COLOR_ORDER = ['red', 'green', 'blue', 'yellow']
 COLOR_RANGES = {
     'red':    [([0,100,100],[10,255,255]), ([170,100,100],[180,255,255])],
@@ -86,12 +78,12 @@ COLOR_RANGES = {
 
 # ── 층별 Hover 포즈 ───────────────────────────────────────────────────
 STACK_HOVER_POSES = {
-    0: np.array([0.0, -0.55, 0.0, -2.22, 0.0, 1.90, 0.8, 0.01, 0.01]),
-    1: np.array([0.0, -0.50, 0.0, -2.07, 0.0, 1.95, 0.8, 0.01, 0.01]),
-    2: np.array([0.0, -0.45, 0.0, -1.92, 0.0, 2.05, 0.8, 0.01, 0.01]),
-    3: np.array([0.0, -0.40, 0.0, -1.77, 0.0, 2.15, 0.8, 0.01, 0.01]),
+    0: np.array([0.0, -0.65, 0.0, -2.35, 0.0, 2.74, 0.8, 0.01, 0.01]),
+    1: np.array([0.0, -0.60, 0.0, -2.20, 0.0, 2.79, 0.8, 0.01, 0.01]),
+    2: np.array([0.0, -0.55, 0.0, -2.05, 0.0, 2.84, 0.8, 0.01, 0.01]),
+    3: np.array([0.0, -0.50, 0.0, -1.90, 0.0, 2.89, 0.8, 0.01, 0.01]),
 }
-STACK_PLACE_DELTA_J3 = -0.08
+STACK_PLACE_DELTA_J3 = -0.12
 
 # ── Attach/Detach 파라미터 ────────────────────────────────────────────
 VELOCITY_THRESHOLD       = 0.005
@@ -102,10 +94,10 @@ DETACH_WAIT_FRAMES       = 50
 PLACE_SETTLE_FRAMES      = 40
 
 # ── Grasp 파라미터 ────────────────────────────────────────────────────
-GRASP_PRE_J3   = -1.9
-GRASP_DELTA_J3 = -0.55
-J1_BASE        = -0.45
-J1_DIST_REF    = 0.50
+GRASP_PRE_J3   = -2.35
+GRASP_DELTA_J3 = -0.20
+J1_BASE        = -0.65
+J1_DIST_REF    = 0.47
 J1_GAIN        = 0.60
 
 
@@ -115,25 +107,22 @@ def _calc_j1(dist_xy):
 
 
 def _build_cam_rotation(cam_pos, look_at):
-    """
-    카메라 회전 행렬 계산
-    Isaac Sim 카메라: X=right, Y=up, Z=backward (OpenGL 방식)
-    """
+    """카메라 회전 행렬 [right | up | forward] 계산 (OpenGL 방식)"""
     forward  = look_at - cam_pos
     forward  = forward / np.linalg.norm(forward)
     world_up = np.array([0.0, 0.0, 1.0])
-    right    = np.cross(forward, world_up)   # ← 순서 변경: forward × up
+    right    = np.cross(forward, world_up)
     if np.linalg.norm(right) < 1e-6:
         right = np.array([1.0, 0.0, 0.0])
     else:
         right = right / np.linalg.norm(right)
-    up = np.cross(right, forward)            # ← right × forward
+    up = np.cross(right, forward)
     up = up / np.linalg.norm(up)
-    return np.column_stack([right, up, -forward])  # ← Z축 반전 (OpenGL)
+    return np.column_stack([right, up, -forward])
 
 
 # ====================================================================== #
-#  CameraIntrinsics: fx/fy 명시적 관리 + GT 기반 자동 캘리브레이션
+#  CameraIntrinsics
 # ====================================================================== #
 
 class CameraIntrinsics:
@@ -152,16 +141,10 @@ class CameraIntrinsics:
         self.cy = self.res_h / 2.0
 
     def calibrate_from_gt(self, pixel_pts, world_pts, depth_map, cam_pos, cam_rot):
-        """
-        GT 월드 좌표 + 픽셀로 fx/fy 역산 캘리브레이션.
-        월드 → 카메라 역변환 후 depth 비율로 sensor_w 추정.
-        """
         if len(pixel_pts) < 2:
             return
-
         fx_list, fy_list = [], []
         R_inv = cam_rot.T
-
         for (u, v), wp in zip(pixel_pts, world_pts):
             u_c = int(np.clip(u, 2, self.res_w - 3))
             v_c = int(np.clip(v, 2, self.res_h - 3))
@@ -169,22 +152,17 @@ class CameraIntrinsics:
             d = float(np.median(patch))
             if not (0.05 < d < 5.0):
                 continue
-
-            # 월드 → 카메라 좌표 역변환
             pc = R_inv @ (wp[:3] - cam_pos)
             x_cam_gt = pc[0]
             y_cam_gt = -pc[1]
-
             if abs(u_c - self.cx) > 10:
                 fx_est = x_cam_gt / ((u_c - self.cx) / d)
                 if 100 < abs(fx_est) < 2000:
                     fx_list.append(fx_est)
-
             if abs(v_c - self.cy) > 10:
                 fy_est = y_cam_gt / ((v_c - self.cy) / d)
                 if 100 < abs(fy_est) < 2000:
                     fy_list.append(fy_est)
-
         if fx_list:
             fx_new = float(np.median(fx_list))
             sensor_w_new = (self.focal_mm * self.res_w) / fx_new
@@ -192,23 +170,58 @@ class CameraIntrinsics:
                   f" | sensor_w: {self.sensor_w_mm:.3f} → {sensor_w_new:.3f}mm")
             self.sensor_w_mm = sensor_w_new
             self._update_params()
-
         if fy_list:
             fy_new = float(np.median(fy_list))
             print(f"[Intrinsics] fy: {self.fy:.1f} → {fy_new:.1f}")
             self.fy = fy_new
 
     def pixel_to_world(self, u, v, depth, cam_pos, cam_rot):
-        """픽셀 + depth → 월드 좌표 (Isaac Sim OpenGL 카메라 좌표계)"""
-        x_cam =  (u - self.cx) * depth / self.fx   # 오른쪽 +
-        y_cam = -(v - self.cy) * depth / self.fy   # 위쪽 + (이미지는 아래로 증가)
-        z_cam = -depth                              # forward가 -Z
-        point_cam   = np.array([x_cam, y_cam, z_cam])
-        point_world = cam_pos + cam_rot @ point_cam
-        return point_world
+        import numpy as np
+        
 
+        z_c = float(depth)
+        x_c = (float(u) - self.cx) * z_c / self.fx
+        y_c = (float(v) - self.cy) * z_c / self.fy
+
+        # 카메라가 -Z 방향을 보고 있으므로:
+        # world_x = cam_x - x_c (카메라 right = 월드 -X)  ← 부호 확인 필요
+        # world_y = cam_y + x_c ... 
+        # 카메라 정면이 월드 -Z이고 위가 월드 +Y이므로:
+        world_x = float(cam_pos[0]) - x_c   # 픽셀 right → 월드 -X? 확인 필요
+        world_y = float(cam_pos[1]) + y_c   # 픽셀 down → 월드 +Y? 확인 필요  
+        world_z = float(cam_pos[2]) - z_c   # 카메라 forward → 월드 -Z
+
+        return [world_x, world_y, world_z]
+        # # 1. 픽셀 -> 카메라 로컬 좌표 (수정 없음)
+        # z_c = float(depth)
+        # x_c = (float(u) - self.cx) * z_c / self.fx
+        # y_c = (float(v) - self.cy) * z_c / self.fy
+        
+        # # 2. 회전 행렬 계산 (수정 없음)
+        # w, x, y, z = [float(val) for val in cam_rot]
+        # r_mat = np.array([
+        #     [1 - 2*y**2 - 2*z**2, 2*x*y - 2*z*w,     2*x*z + 2*y*w],
+        #     [2*x*y + 2*z*w,     1 - 2*x**2 - 2*z**2, 2*y*z - 2*x*w],
+        #     [2*x*z - 2*y*w,     2*y*z + 2*x*w,     1 - 2*x**2 - 2*y**2]
+        # ])
+
+        # # 3. [수정 포인트] 축 방향 조정
+        # # Isaac Sim의 카메라 좌표계 표준에 맞춰 x, y 부호를 조정합니다.
+        # # 정면이 -Z이므로 z_c에 마이너스를 붙이고, 
+        # # 로그상 반대로 움직이는 y_c의 마이너스를 제거하거나 방향을 맞춰봅니다.
+        # # 일단 가장 가능성 높은 '표준 반전' 세팅입니다:
+        # p_cv = np.array([x_c, y_c, z_c])
+        
+        # # 4. 월드 좌표 변환
+        # p_world_vec = r_mat @ p_cv
+        
+        # world_x = float(cam_pos[0]) + p_world_vec[0]
+        # world_y = float(cam_pos[1]) + p_world_vec[1]
+        # world_z = float(cam_pos[2]) + p_world_vec[2]
+
+        # return [world_x, world_y, world_z]
+    
     def to_camera_info_msg(self, frame_id="camera_frame"):
-        """ROS2 CameraInfo 메시지 생성"""
         try:
             from sensor_msgs.msg import CameraInfo
             msg = CameraInfo()
@@ -217,17 +230,9 @@ class CameraIntrinsics:
             msg.height = self.res_h
             msg.distortion_model = "plumb_bob"
             msg.d = [0.0, 0.0, 0.0, 0.0, 0.0]
-            msg.k = [
-                self.fx, 0.0,     self.cx,
-                0.0,     self.fy, self.cy,
-                0.0,     0.0,     1.0,
-            ]
+            msg.k = [self.fx, 0.0, self.cx, 0.0, self.fy, self.cy, 0.0, 0.0, 1.0]
             msg.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-            msg.p = [
-                self.fx, 0.0,     self.cx, 0.0,
-                0.0,     self.fy, self.cy, 0.0,
-                0.0,     0.0,     1.0,     0.0,
-            ]
+            msg.p = [self.fx, 0.0, self.cx, 0.0, 0.0, self.fy, self.cy, 0.0, 0.0, 0.0, 1.0, 0.0]
             return msg
         except ImportError:
             return None
@@ -238,9 +243,23 @@ class CameraIntrinsics:
 # ====================================================================== #
 
 class VisionController:
-    def __init__(self, franka, world, ros2_bridge=None):
+    def __init__(self, franka, world, camera, ros2_bridge=None):
         self.franka      = franka
         self.world       = world
+
+        # [수정] 전달받은 camera가 가짜(dict 등)일 경우를 대비해 직접 Prim에서 생성합니다.
+        from omni.isaac.sensor import Camera
+        try:
+            # camera 객체에 get_world_pose 함수가 있는지 확인 (진짜 객체인지 체크)
+            if not hasattr(camera, "get_world_pose"):
+                print("[Vision] 전달받은 camera가 객체가 아닙니다. 직접 /World/TopCamera를 연결합니다.")
+                self.camera = Camera(prim_path="/World/TopCamera")
+            else:
+                self.camera = camera
+        except Exception as e:
+            print(f"[Vision] 카메라 연결 중 오류 발생: {e}. 기본 경로로 재연결합니다.")
+            self.camera = Camera(prim_path="/World/TopCamera")
+
         self.ros2_bridge = ros2_bridge or {'enabled': False}
         self.controller  = franka.get_articulation_controller()
         self.app         = omni.kit.app.get_app()
@@ -252,6 +271,8 @@ class VisionController:
         self.current_cube_index = None
         self.cube_attached      = False
         self._stable_count      = 0
+        self._retry_count       = 0
+        self._exclude_cubes_cache = None
         self._external_command  = None
         self._external_target   = None
 
@@ -270,23 +291,30 @@ class VisionController:
         self.rgb_annot         = None
         self.depth_annot       = None
 
-        # [v13] Intrinsics + 카메라 회전
         self.cam_intrinsics = CameraIntrinsics(
             CAM_RES_W, CAM_RES_H, CAM_FOCAL_LEN, sensor_w_mm=20.955)
         self._cam_rot = _build_cam_rotation(CAM_POSITION, CAM_LOOK_AT)
 
-        self._ros2_pub        = {}
-        self._ros2_sub        = {}
-        self._ros2_node       = None
-        self._pc_frame_count  = 0
-        self._pc_every        = 10  # 10프레임마다 pointcloud 1회
+        self._ros2_pub       = {}
+        self._ros2_sub       = {}
+        self._ros2_node      = None
+        self._pc_frame_count = 0
+        self._pc_every       = 10
 
         self._init_ros2_comms()
 
-        print("[VisionController v13]")
+        # [핵심 수정] 객체 내부에 직접 cx, cy 연결
+        # cam_intrinsics 안에 있는 값을 밖으로 꺼내줍니다.
+        self.cx = self.cam_intrinsics.cx
+        self.cy = self.cam_intrinsics.cy
+        # 혹시 몰라 fx, fy도 직접 연결
+        self.fx = self.cam_intrinsics.fx
+        self.fy = self.cam_intrinsics.fy
+
+        print("[VisionController v14]")
         print(f"  CUBE_REST_Z  = {CUBE_REST_Z:.3f}m")
         print(f"  DEPTH_TRUST  = {DEPTH_TRUST_MM:.0f}mm")
-        print(f"  fx={self.cam_intrinsics.fx:.1f}, fy={self.cam_intrinsics.fy:.1f}")
+        print(f"  Camera Intrinsics: fx={self.fx:.1f}, cx={self.cx:.1f}, cy={self.cy:.1f}")
         print(f"  ROS2 = {'✅' if self.ros2_bridge.get('enabled') else '⚠️'}")
 
     # ------------------------------------------------------------------ #
@@ -304,8 +332,6 @@ class VisionController:
             from sensor_msgs.msg import CameraInfo, PointCloud2
 
             self._ros2_node = rclpy.create_node('isaac_vision_controller')
-
-            # 퍼블리셔
             self._ros2_pub['cube_detections'] = self._ros2_node.create_publisher(
                 PoseArray, '/isaac/cube_detections', 10)
             self._ros2_pub['stack_status'] = self._ros2_node.create_publisher(
@@ -316,17 +342,13 @@ class VisionController:
                 CameraInfo, '/isaac/camera_info', 10)
             self._ros2_pub['pointcloud'] = self._ros2_node.create_publisher(
                 PointCloud2, '/isaac/pointcloud', 1)
-
-            # 서브스크라이버
             self._ros2_sub['stack_command'] = self._ros2_node.create_subscription(
                 String, '/stack_command', self._on_stack_command, 10)
             self._ros2_sub['target_pose'] = self._ros2_node.create_subscription(
                 Pose, '/target_pose', self._on_target_pose, 10)
-
             print("[ROS2] ✅ Initialized")
             print("  Pub: /isaac/{cube_detections, stack_status, ee_pose, camera_info, pointcloud}")
             print("  Sub: /stack_command, /target_pose")
-
         except Exception as e:
             print(f"[ROS2] 초기화 실패: {e}")
             self.ros2_bridge['enabled'] = False
@@ -402,17 +424,12 @@ class VisionController:
             pass
 
     def _publish_pointcloud(self, rgb, depth):
-        """
-        [v13] RGB + Depth → PointCloud2 (XYZRGB) 퍼블리시
-        테이블 위 영역만 (z > 0.48m), 4픽셀 서브샘플링
-        """
         if not self.ros2_bridge.get('enabled'):
             return
         if rgb is None or depth is None:
             return
         try:
             import sensor_msgs.msg as sensor_msgs
-
             h, w = depth.shape[:2]
             step = 4
             us = np.arange(0, w, step)
@@ -420,63 +437,44 @@ class VisionController:
             uu, vv = np.meshgrid(us, vs)
             uu = uu.flatten().astype(np.int32)
             vv = vv.flatten().astype(np.int32)
-
             dd = depth[vv, uu]
             valid = (dd > 0.3) & (dd < 2.5)
             uu, vv, dd = uu[valid], vv[valid], dd[valid]
-
             if len(uu) == 0:
                 return
-
-            # 픽셀 → 월드
             x_cam = (uu - self.cam_intrinsics.cx) * dd / self.cam_intrinsics.fx
             y_cam = -((vv - self.cam_intrinsics.cy) * dd / self.cam_intrinsics.fy)
             z_cam = dd
             pts_cam   = np.stack([x_cam, y_cam, z_cam], axis=1)
             pts_world = (self._cam_rot @ pts_cam.T).T + CAM_POSITION
-
-            # 테이블 위만
             mask      = pts_world[:, 2] > 0.48
             pts_world = pts_world[mask]
             uu_f      = uu[mask]
             vv_f      = vv[mask]
-
             if len(pts_world) == 0:
                 return
-
-            rgb_s = rgb[vv_f, uu_f]  # (N, 3)
-
-            # PointCloud2 빌드 (XYZRGB)
+            rgb_s = rgb[vv_f, uu_f]
             cloud = sensor_msgs.PointCloud2()
             cloud.header.frame_id = "world"
             cloud.height = 1
             cloud.width  = len(pts_world)
             cloud.fields = [
-                sensor_msgs.PointField(name='x', offset=0,
-                    datatype=sensor_msgs.PointField.FLOAT32, count=1),
-                sensor_msgs.PointField(name='y', offset=4,
-                    datatype=sensor_msgs.PointField.FLOAT32, count=1),
-                sensor_msgs.PointField(name='z', offset=8,
-                    datatype=sensor_msgs.PointField.FLOAT32, count=1),
-                sensor_msgs.PointField(name='rgb', offset=12,
-                    datatype=sensor_msgs.PointField.FLOAT32, count=1),
+                sensor_msgs.PointField(name='x', offset=0,  datatype=sensor_msgs.PointField.FLOAT32, count=1),
+                sensor_msgs.PointField(name='y', offset=4,  datatype=sensor_msgs.PointField.FLOAT32, count=1),
+                sensor_msgs.PointField(name='z', offset=8,  datatype=sensor_msgs.PointField.FLOAT32, count=1),
+                sensor_msgs.PointField(name='rgb', offset=12, datatype=sensor_msgs.PointField.FLOAT32, count=1),
             ]
             cloud.is_bigendian = False
             cloud.point_step   = 16
             cloud.row_step     = 16 * len(pts_world)
             cloud.is_dense     = True
-
             buf = []
             for pt, c in zip(pts_world, rgb_s):
                 r, g, b = int(c[0]), int(c[1]), int(c[2])
-                rgb_packed = struct.unpack('f',
-                    struct.pack('I', (r << 16) | (g << 8) | b))[0]
-                buf.append(struct.pack('ffff',
-                    float(pt[0]), float(pt[1]), float(pt[2]), rgb_packed))
-
+                rgb_packed = struct.unpack('f', struct.pack('I', (r << 16) | (g << 8) | b))[0]
+                buf.append(struct.pack('ffff', float(pt[0]), float(pt[1]), float(pt[2]), rgb_packed))
             cloud.data = b''.join(buf)
             self._ros2_pub['pointcloud'].publish(cloud)
-
         except Exception as e:
             print(f"[ROS2] pointcloud 오류: {e}")
 
@@ -504,7 +502,10 @@ class VisionController:
         )
         rp = rep.create.render_product(rep_cam, (CAM_RES_W, CAM_RES_H))
         self.rgb_annot   = rep.AnnotatorRegistry.get_annotator("rgb")
-        self.depth_annot = rep.AnnotatorRegistry.get_annotator("distance_to_camera")
+        
+        # [수정] distance_to_camera 대신 distance_to_image_plane 사용
+        self.depth_annot = rep.AnnotatorRegistry.get_annotator("distance_to_image_plane")
+        
         self.rgb_annot.attach([rp])
         self.depth_annot.attach([rp])
         self._rep_ready = True
@@ -535,7 +536,6 @@ class VisionController:
         if depth_data is not None and len(depth_data) > 0:
             depth = np.array(depth_data, dtype=np.float32)
 
-        # [v13] 주기적 PointCloud + CameraInfo 퍼블리시
         self._pc_frame_count += 1
         if self._pc_frame_count >= self._pc_every:
             self._pc_frame_count = 0
@@ -553,27 +553,38 @@ class VisionController:
         return cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
 
     # ------------------------------------------------------------------ #
-    #  [v13] 개선된 Depth 변환
+    #  Depth 변환
     # ------------------------------------------------------------------ #
 
     def _depth_pixel_to_world(self, u, v, depth_map):
-        if depth_map is None:
-            return None
         try:
-            h, w = depth_map.shape[:2]
-            u_c = int(np.clip(u, 2, w - 3))
-            v_c = int(np.clip(v, 2, h - 3))
-            # 5x5 패치 median
-            patch = depth_map[v_c-2:v_c+3, u_c-2:u_c+3]
-            d = float(np.median(patch))
-            if not (0.05 < d < 5.0):
+            depth = depth_map[int(v), int(u)]
+            if depth > 10.0 or depth <= 0:
                 return None
-            point_world = self.cam_intrinsics.pixel_to_world(
-                u_c, v_c, d, CAM_POSITION, self._cam_rot)
-            point_world[2] = CUBE_REST_Z
-            return point_world
+
+            # top-down 카메라 고정 파라미터 사용 (쿼터니언 대신)
+            cam_pos = CAM_POSITION  # [0.5, 0.0, 1.5]
+
+            x_c = (u - self.cx) * depth / self.fx
+            y_c = (v - self.cy) * depth / self.fy
+
+            # top-down: 픽셀 x → 월드 y 반전, 픽셀 y → 월드 x
+            world_x = cam_pos[0] - y_c
+            world_y = cam_pos[1] - x_c
+            world_z = cam_pos[2] - depth
+
+            return np.array([world_x, world_y, world_z])
+
         except Exception as e:
-            print(f"[Vision] Depth 변환 오류: {e}")
+            print(f"[Vision] 픽셀 변환 오류: {e}")
+            return None
+
+        except Exception as e:
+            print(f"[Vision] 픽셀 변환 오류: {e}")
+            return None
+
+        except Exception as e:
+            print(f"[Vision] 픽셀 변환 오류: {e}")
             return None
 
     def _pixel_to_world_homography(self, u, v):
@@ -588,34 +599,31 @@ class VisionController:
             return None
 
     def _best_position(self, u, v, depth_map, cube_index):
-        gt    = get_cube_position(cube_index)
         pos_d = self._depth_pixel_to_world(u, v, depth_map)
+    
+        if pos_d is not None:
+            gt = get_cube_position(cube_index)
+            # 에러 계산 (미터 단위)
+            actual_err = np.linalg.norm(pos_d[:2] - gt[:2]) if gt is not None else 0
+            
+            # [핵심] 이제 Homography가 실패해도, 이 수식만 믿고 'vision_direct'로 보냅니다.
+            # 모드 이름은 구분하기 쉽게 'yolo_vision_direct'로 찍히게 두겠습니다.
+            return pos_d, 'yolo_vision_direct', actual_err
 
-        if pos_d is not None and gt is not None:
-            err_mm = np.linalg.norm(pos_d[:2] - gt[:2]) * 1000
-            if err_mm < DEPTH_TRUST_MM:
-                self.performance['depth_used'] += 1
-                return pos_d, 'depth', err_mm / 1000
-            print(f"[Vision] Depth 오차 {err_mm:.0f}mm > {DEPTH_TRUST_MM:.0f}mm → Homography")
-
-        pos_h = self._pixel_to_world_homography(u, v)
-        if pos_h is not None and gt is not None:
-            err_mm = np.linalg.norm(pos_h[:2] - gt[:2]) * 1000
-            if err_mm < DEPTH_TRUST_MM:
-                return pos_h, 'homography', err_mm / 1000
-
+        # 2. 혹시라도 위 수식에서 None이 나오면 최후의 수단으로 GT(정답) 사용
+        gt = get_cube_position(cube_index)
         if gt is not None:
-            self.performance['gt_fallback'] += 1
-            return gt, 'gt', 0.0
+            return gt, 'gt_fallback', 0.0
+            
         return None, None, 0.0
 
     # ------------------------------------------------------------------ #
-    #  [v13] 캘리브레이션 (Homography + Depth Intrinsics)
+    #  캘리브레이션
     # ------------------------------------------------------------------ #
 
     def calibrate_homography(self):
         print("\n" + "="*60)
-        print("HOMOGRAPHY + DEPTH INTRINSICS CALIBRATION (v13)")
+        print("HOMOGRAPHY + DEPTH INTRINSICS CALIBRATION (v14)")
         print("="*60)
 
         rgb, depth = self._get_frames()
@@ -633,8 +641,7 @@ class VisionController:
             if gt is None:
                 continue
             mask = self._get_color_mask(hsv, color_name)
-            cnts = cv2.findContours(
-                mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+            cnts = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
             if not cnts or cv2.contourArea(max(cnts, key=cv2.contourArea)) < 300:
                 print(f"  {color_name} (Cube_{cube_idx}): 미감지")
                 continue
@@ -652,16 +659,13 @@ class VisionController:
             print(f"  {color_name} (Cube_{cube_idx}): "
                   f"Pixel=({cx},{cy}) | GT=({gt[0]:.3f},{gt[1]:.3f}) | {depth_str}")
 
-        # [v13] Depth intrinsics 캘리브레이션
-        if len(pixel_pts) >= 2 and depth is not None:
+        if len(pixel_pts) >= 1 and depth is not None:
             print("\n[Intrinsics] Depth intrinsics 캘리브레이션...")
             self.cam_intrinsics.calibrate_from_gt(
                 pixel_pts, world_pts, depth, CAM_POSITION, self._cam_rot)
             print(f"[Intrinsics] ✅ fx={self.cam_intrinsics.fx:.1f}, "
                   f"fy={self.cam_intrinsics.fy:.1f}, "
                   f"sensor_w={self.cam_intrinsics.sensor_w_mm:.3f}mm")
-
-            # 캘리브레이션 후 정확도 재확인
             print("\n[Calibration] Depth 정확도 재확인:")
             for (px, py), gt in zip(pixel_pts, world_pts):
                 pos_d = self._depth_pixel_to_world(px, py, depth)
@@ -670,15 +674,33 @@ class VisionController:
                     print(f"  ({px},{py}) → ({pos_d[0]:.3f},{pos_d[1]:.3f}) "
                           f"GT=({gt[0]:.3f},{gt[1]:.3f}) Err={err_mm:.0f}mm")
 
-        # Homography
-        if len(pixel_pts) >= 4:
+        if len(pixel_pts) >= 1:
             pixel_arr = np.array([[p[0], p[1]] for p in pixel_pts], dtype=np.float32)
             world_arr = np.array([[w[0], w[1]] for w in world_pts], dtype=np.float32)
-            self.homography_matrix, _ = cv2.findHomography(pixel_arr, world_arr)
-            status = "완료" if self.homography_matrix is not None else "실패"
+
+            if len(pixel_pts) >= 4:
+                # 4개 이상일 때만 정밀 보정 실행
+                self.homography_matrix, _ = cv2.findHomography(pixel_arr, world_arr)
+                status = "정밀 보정(4개 이상) 완료"
+            else:
+                # 1~3개일 때는 에러 방지를 위해 행렬 생성 안 함 (수식 모드 사용)
+                self.homography_matrix = None
+                status = f"감지 부족({len(pixel_pts)}개) -> 수식 모드 유지"
+            
             print(f"\n[Calibration] Homography {status}")
         else:
-            print(f"\n[Calibration] 감지 {len(pixel_pts)}개 → Homography 생략")
+            # 아예 감지가 안 됐을 때
+            self.homography_matrix = None
+            print(f"\n[Calibration] 감지 0개 → Homography 생략")
+
+        # 임시 debug (depth 값 확인)
+        if depth is not None:
+            print(f"[DEBUG] depth shape      = {depth.shape}")
+            print(f"[DEBUG] depth min/max    = {depth.min():.3f} / {depth.max():.3f}")
+            print(f"[DEBUG] depth(248,214)   = {depth[214, 248]:.4f}m  ← blue 픽셀")
+            print(f"[DEBUG] depth(643,245)   = {depth[245, 643]:.4f}m  ← red 픽셀")
+            print(f"[DEBUG] depth(378,245)   = {depth[245, 378]:.4f}m  ← green 픽셀")
+            print(f"[DEBUG] depth(411,318)   = {depth[318, 411]:.4f}m  ← yellow 픽셀")
 
         self.calibrated = True
         self._publish_stack_status("calibrated")
@@ -687,7 +709,7 @@ class VisionController:
         return True
 
     # ------------------------------------------------------------------ #
-    #  큐브 감지
+    #  [v14] YOLO 기반 큐브 감지
     # ------------------------------------------------------------------ #
 
     def detect_cubes_from_camera(self, exclude_cubes=None):
@@ -695,9 +717,14 @@ class VisionController:
         if rgb is None:
             return self._gt_fallback(exclude_cubes)
 
-        results = self.yolo_model(rgb, conf=0.5, iou=0.3, verbose=False)
+        # 임시 디버그: 실제 카메라 이미지 저장
+        import cv2 as _cv2
+        _bgr = _cv2.cvtColor(rgb, _cv2.COLOR_RGB2BGR)
+        _cv2.imwrite("/tmp/actual_cam.jpg", _bgr)
 
-        # 클래스별 최고 confidence 박스만 선택
+        results = self.yolo_model(rgb, conf=0.25, iou=0.3, verbose=False)
+
+        # 클래스별 최고 confidence 박스 1개만 선택
         best_per_class = {}
         for r in results:
             for box in r.boxes:
@@ -719,11 +746,9 @@ class VisionController:
                 continue
             color_name = COLOR_ORDER[cls_id]
             cx, cy = info['cx'], info['cy']
-
             pos, method, err = self._best_position(cx, cy, depth, cls_id)
             if pos is None:
                 continue
-
             detected.append({
                 'color':           color_name,
                 'index':           cls_id,
@@ -753,14 +778,16 @@ class VisionController:
                     })
                     self.performance['gt_fallback'] += 1
 
+        detected = sorted(detected, key=lambda x: x['index']) 
+
         print(f"[Vision] YOLO detected {len(detected)} cubes:")
         for cube in detected:
             p   = cube['position']
             pix = cube['pixel_pos']
             print(f"  {cube['color']} (Cube_{cube['index']}): "
-                f"Pixel={pix} | Pos=({p[0]:.3f},{p[1]:.3f},{p[2]:.3f}) | "
-                f"[{cube['method']}] conf={cube['conf']:.2f} "
-                f"Err={cube['detection_error']*1000:.1f}mm")
+                  f"Pixel={pix} | Pos=({p[0]:.3f},{p[1]:.3f},{p[2]:.3f}) | "
+                  f"[{cube['method']}] conf={cube['conf']:.2f} "
+                  f"Err={cube['detection_error']*1000:.1f}mm")
 
         self._publish_cube_detections(detected)
         return detected
@@ -774,9 +801,98 @@ class VisionController:
             if pos is not None:
                 fallback.append({'color': COLOR_ORDER[i], 'index': i,
                                   'position': pos, 'pixel_pos': None,
-                                  'method': 'gt_fallback', 'detection_error': 0.0})
+                                  'method': 'gt_fallback', 'detection_error': 0.0,
+                                  'conf': 0.0})
         print(f"[Vision] GT Fallback: {len(fallback)} cubes")
         return fallback
+
+    # ------------------------------------------------------------------ #
+    #  [v14] EE pose를 self.franka에서 직접 읽는 attach 함수
+    # ------------------------------------------------------------------ #
+
+    def _attach_cube_to_ee(self, cube_index):
+        """
+        self.franka.end_effector.get_world_pose() 로 EE pose 읽기.
+        cube_utils의 attach_cube_to_ee() 대신 이걸 사용.
+        """
+        stage     = get_current_stage()
+        cube_path = f"/World/Cube_{cube_index}"
+        ee_path   = "/World/Franka/panda_hand"
+
+        cube_prim = stage.GetPrimAtPath(cube_path)
+        ee_prim   = stage.GetPrimAtPath(ee_path)
+
+        if not cube_prim or not cube_prim.IsValid():
+            print(f"[Error] Cube_{cube_index} not found")
+            return False
+        if not ee_prim or not ee_prim.IsValid():
+            print(f"[Error] EE prim not found")
+            return False
+
+        # ── 큐브 pose: RigidPrim (PhysX 실시간) ──
+        cube_pos, cube_rot = _get_rigid_world_pose(cube_path)
+        if cube_pos is None:
+            print(f"[Error] Cube pose 읽기 실패")
+            return False
+
+        # ── EE pose: self.franka.end_effector 직접 사용 ──
+        try:
+            ee_pos_raw, ee_quat_raw = self.franka.end_effector.get_world_pose()
+            ee_pos = np.array(ee_pos_raw, dtype=float)
+            quat_xyzw = np.array(ee_quat_raw, dtype=float)
+
+            quat_wxyz = np.array([quat_xyzw[3], quat_xyzw[0], quat_xyzw[1], quat_xyzw[2]])
+            if quat_wxyz[0] < 0:
+                quat_wxyz = -quat_wxyz
+
+            ee_rot = _quat_wxyz_to_rotation_matrix(quat_wxyz)
+            print(f"[Cube] ✅ EE pose via franka.end_effector")
+            print(f"[DEBUG] EE rot trace = {np.trace(ee_rot):.3f}  (정상: ~3.0)")
+
+        except Exception as e:
+            print(f"[Cube] franka.end_effector 실패: {e}")
+            return False
+
+
+        except Exception as e: 
+            print(f"[Cube] cube_pos = {cube_pos.round(4)}, trace={np.trace(cube_rot):.3f}")
+            print(f"[Cube] ee_pos   = {ee_pos.round(4)},   trace={np.trace(ee_rot):.3f}")
+
+            rel_pos = ee_rot.T @ (cube_pos - ee_pos)
+            rel_rot = ee_rot.T @ cube_rot
+            trace   = np.trace(rel_rot)
+
+            distance = np.linalg.norm(cube_pos - ee_pos)
+            print(f"[Cube] EE-큐브 거리: {distance*100:.1f}cm")
+            if distance > 0.15:  # 15cm 이상이면 안 잡힌 것
+                print(f"[Cube] ❌ 거리 {distance*100:.1f}cm > 15cm → attach 취소")
+                return False
+
+            if trace < 2.5:
+                print(f"[Cube] ⚠️  rot_trace={trace:.3f} (정상=~3.0)")
+            else:
+                print(f"[Cube] ✅ rot_trace={trace:.3f}")
+
+            # velocity 리셋
+            _reset_rigid_body_velocity(cube_prim)
+
+            # joint 생성
+            joint_path = f"/World/GraspJoint_{cube_index}"
+            existing = stage.GetPrimAtPath(joint_path)
+            if existing and existing.IsValid():
+                stage.RemovePrim(existing.GetPath())
+
+            joint = UsdPhysics.FixedJoint.Define(stage, joint_path)
+            joint.CreateBody0Rel().SetTargets([cube_prim.GetPath()])
+            joint.CreateBody1Rel().SetTargets([ee_prim.GetPath()])
+            joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
+            joint.CreateLocalRot0Attr().Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
+            joint.CreateLocalPos1Attr().Set(_np_to_gf_vec3f(rel_pos))
+            joint.CreateLocalRot1Attr().Set(_rotation_matrix_to_quat(rel_rot))
+
+            print(f"[Cube] ✅ Attached Cube_{cube_index} | "
+                f"pos={rel_pos.round(4)}, rot_trace={trace:.3f}")
+            return True
 
     # ------------------------------------------------------------------ #
     #  보조
@@ -809,7 +925,6 @@ class VisionController:
             return
         cmd = self._external_command
         self._external_command = None
-
         if cmd == "stop":
             self.state = STATE_IDLE; self.step_count = 0
             self._publish_stack_status("stopped")
@@ -825,7 +940,7 @@ class VisionController:
                 f"state={self.state}|attached={self.cube_attached}|cube={self.current_cube_index}")
 
     # ------------------------------------------------------------------ #
-    #  Grasp / Place (v12와 동일 로직)
+    #  Grasp / Place
     # ------------------------------------------------------------------ #
 
     def auto_grasp(self, cube_index=None, exclude_cubes=None):
@@ -833,6 +948,10 @@ class VisionController:
             self.calibrated = True
         if self.state != STATE_IDLE:
             return False
+        
+        self._retry_count = 0                          
+        self._exclude_cubes_cache = exclude_cubes      
+        self._target_cube_index = cube_index     
 
         print("\n[Phase 3: Vision] Starting grasp...")
         det = self.detect_cubes_from_camera(exclude_cubes=exclude_cubes)
@@ -846,13 +965,14 @@ class VisionController:
                 if pos is None:
                     return False
                 target = {'color': COLOR_ORDER[cube_index], 'index': cube_index,
-                          'position': pos, 'method': 'gt_fallback', 'detection_error': 0.0}
+                        'position': pos, 'method': 'gt_fallback', 'detection_error': 0.0}
         else:
             target = det[0]
 
         self.current_cube_index = target['index']
         pos     = target['position']
         angle   = np.arctan2(pos[1], pos[0])
+        angle  -= 0.05
         dist_xy = np.sqrt(pos[0]**2 + pos[1]**2)
         j1_grasp = _calc_j1(dist_xy)
 
@@ -910,6 +1030,29 @@ class VisionController:
 
     def is_busy(self):
         return self.state != STATE_IDLE
+    
+    def _move_to_position(self, target_pos, target_ori=None, steps=150):
+        """RMPFlow로 EE를 목표 위치로 이동"""
+        from omni.isaac.core.utils.rotations import euler_angles_to_quat
+        if target_ori is None:
+            # 아래를 향하는 기본 orientation
+            target_ori = euler_angles_to_quat(
+                np.array([0.0, np.pi, 0.0]))
+
+        for _ in range(steps):
+            actions = self._rmpflow.forward(
+                target_end_effector_position=target_pos,
+                target_end_effector_orientation=target_ori
+            )
+            self._articulation_controller.apply_action(actions)
+            self.world.step(render=True)
+            self.app.update()
+
+        ee_pos, _ = self.franka.end_effector.get_world_pose()
+        err = np.linalg.norm(np.array(ee_pos) - target_pos)
+        print(f"[RMPFlow] 목표={target_pos.round(3)} "
+            f"도달={np.array(ee_pos).round(3)} err={err*1000:.1f}mm")
+        return err
 
     # ------------------------------------------------------------------ #
     #  상태머신
@@ -979,8 +1122,52 @@ class VisionController:
             if self._stable_count >= ATTACH_STABLE_COUNT_NEED or self.step_count >= ATTACH_TIMEOUT_FRAMES:
                 if self.step_count >= ATTACH_TIMEOUT_FRAMES and self._stable_count < ATTACH_STABLE_COUNT_NEED:
                     print(f"[Vision] ⚠️  Attach timeout (vel={max_vel:.4f})")
-                attach_cube_to_ee(self.current_cube_index)
+
+                success = self._attach_cube_to_ee(self.current_cube_index)
+                if not success:
+                    self._retry_count += 1
+                    if self._retry_count >= 3:
+                        print(f"[Vision] ❌ 재시도 {self._retry_count}회 초과 → 스킵")
+                        self._retry_count = 0
+                        self.cube_attached = False
+                        self.current_cube_index = None
+                        self.step_count = 0; self._stable_count = 0
+                        self.state = STATE_IDLE
+                        return
+
+                    print(f"[Vision] ❌ Attach 실패 (시도 {self._retry_count}/3) → 재파지")
+                    # 재감지해서 포즈 갱신
+                    det = self.detect_cubes_from_camera(exclude_cubes=self._exclude_cubes_cache)
+                    target = next((d for d in det if d['index'] == self.current_cube_index), None)
+                    if target is None:
+                        print(f"[Vision] ❌ 재감지 실패 → 스킵")
+                        self._retry_count = 0
+                        self.cube_attached = False
+                        self.current_cube_index = None
+                        self.step_count = 0; self._stable_count = 0
+                        self.state = STATE_IDLE
+                        return
+
+                    # auto_grasp 내부 포즈 세팅 로직 그대로 복사
+                    pos     = target['position']
+                    angle   = np.arctan2(pos[1], pos[0]) - 0.05
+                    dist_xy = np.sqrt(pos[0]**2 + pos[1]**2)
+                    j1_grasp = _calc_j1(dist_xy)
+                    self._transit_pose        = TRANSIT_POSE.copy()
+                    self._transit_pose[0]     = angle
+                    self._pre_grasp_pose      = np.array([angle, j1_grasp, 0.0, GRASP_PRE_J3, 0.0, 1.8, 0.8, 0.04, 0.04])
+                    self._grasp_pose          = self._pre_grasp_pose.copy()
+                    self._grasp_pose[3]      += GRASP_DELTA_J3
+                    self._lift_pose           = self._grasp_pose.copy()
+                    self._lift_pose[1]       -= 0.4
+                    self._lift_pose[3]       += 0.8
+
+                    self.step_count = 0; self._stable_count = 0
+                    self.state = STATE_OPEN_GRIPPER
+                    return
+
                 self.cube_attached = True
+                self._retry_count = 0
                 print(f"[Vision] Attached Cube_{self.current_cube_index}")
                 self.step_count = 0; self._stable_count = 0; self.state = STATE_LIFT
 

@@ -238,11 +238,6 @@ def _reset_rigid_body_velocity(cube_prim):
 # ------------------------------------------------------------------ #
 
 def attach_cube_to_ee(cube_index):
-    """
-    큐브를 EE에 FixedJoint로 부착.
-    Transform 읽기: RigidPrim(PhysX) → USD fallback
-    attach 직전 velocity 리셋으로 snap 방지.
-    """
     stage = get_current_stage()
     cube_path = f"/World/Cube_{cube_index}"
     ee_path   = "/World/Franka/panda_hand"
@@ -257,43 +252,33 @@ def attach_cube_to_ee(cube_index):
         print(f"[Error] End effector not found")
         return False
 
-    # 1순위: RigidPrim API
+    # ── 큐브: RigidPrim으로 읽기 ──
     cube_pos, cube_rot = _get_rigid_world_pose(cube_path)
-    ee_pos,   ee_rot   = _get_rigid_world_pose(ee_path)
 
-    # ── DEBUG: 쿼터니언 원본값 확인 ──────────────────────────────
-    if ee_pos is not None:
-        from omni.isaac.core.prims import RigidPrim
-        _rigid_ee   = RigidPrim(prim_path=ee_path)
-        _rigid_cube = RigidPrim(prim_path=cube_path)
-        _, quat_ee   = _rigid_ee.get_world_pose()
-        _, quat_cube = _rigid_cube.get_world_pose()
-        print(f"[DEBUG] EE   quat raw  = {quat_ee}")
-        print(f"[DEBUG] EE   quat norm = {np.linalg.norm(quat_ee):.4f}")
-        print(f"[DEBUG] Cube quat raw  = {quat_cube}")
-        print(f"[DEBUG] Cube quat norm = {np.linalg.norm(quat_cube):.4f}")
-        print(f"[DEBUG] EE   rot_mat =\n{ee_rot.round(4)}")
-        print(f"[DEBUG] EE   rot trace = {np.trace(ee_rot):.4f}")
-        print(f"[DEBUG] Cube rot_mat =\n{cube_rot.round(4)}")
-        print(f"[DEBUG] Cube rot trace = {np.trace(cube_rot):.4f}")
-    # ──────────────────────────────────────────────────────────────
+    # ── EE: Franka articulation API로 읽기 ──
+    try:
+        from omni.isaac.franka import Franka
+        franka_prim = Franka(prim_path="/World/Franka", name="franka_temp")
+        ee_pos_raw, ee_quat_raw = franka_prim.end_effector.get_world_pose()
+        ee_pos = np.array(ee_pos_raw, dtype=float)
+        ee_rot = _quat_wxyz_to_rotation_matrix(np.array(ee_quat_raw, dtype=float))
+        print(f"[Cube] ✅ EE via Franka API")
+        print(f"[Cube] ee_pos = {ee_pos.round(4)}, trace={np.trace(ee_rot):.3f}")
+    except Exception as e:
+        print(f"[Cube] Franka API 실패: {e} → USD fallback")
+        ee_pos, ee_rot = _get_usd_world_pose(ee_prim, "ee")
 
-    if cube_pos is not None and ee_pos is not None:
-        print(f"[Cube] ✅ Using RigidPrim API (PhysX direct)")
-        print(f"[Cube] cube_world_pos = {cube_pos.round(4)}")
-        print(f"[Cube] ee_world_pos   = {ee_pos.round(4)}")
-        rel_pos = ee_rot.T @ (cube_pos - ee_pos)
-        rel_rot = ee_rot.T @ cube_rot
-    else:
-        # 2순위: USD fallback
-        print(f"[Cube] ⚠️  RigidPrim failed → USD fallback")
-        cube_pos, cube_rot = _get_usd_world_pose(cube_prim, "cube")
-        ee_pos,   ee_rot   = _get_usd_world_pose(ee_prim,   "ee")
-        if cube_pos is None or ee_pos is None:
-            print(f"[Error] All transform methods failed.")
-            return False
-        rel_pos = ee_rot.T @ (cube_pos - ee_pos)
-        rel_rot = ee_rot.T @ cube_rot
+    if cube_pos is None or ee_pos is None:
+        print(f"[Error] pose 읽기 실패")
+        return False
+
+    print(f"[Cube] cube_world_pos = {cube_pos.round(4)}")
+    print(f"[Cube] ee_world_pos   = {ee_pos.round(4)}")
+    print(f"[Cube] cube rot_trace = {np.trace(cube_rot):.3f}")
+    print(f"[Cube] ee   rot_trace = {np.trace(ee_rot):.3f}")
+
+    rel_pos = ee_rot.T @ (cube_pos - ee_pos)
+    rel_rot = ee_rot.T @ cube_rot
 
     trace = np.trace(rel_rot)
     if trace < 2.5:
@@ -303,7 +288,6 @@ def attach_cube_to_ee(cube_index):
 
     _reset_rigid_body_velocity(cube_prim)
 
-    # 기존 joint 제거 후 재생성
     joint_path = f"/World/GraspJoint_{cube_index}"
     existing = stage.GetPrimAtPath(joint_path)
     if existing and existing.IsValid():
