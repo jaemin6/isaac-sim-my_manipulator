@@ -48,6 +48,7 @@ STATE_OPEN_GRIPPER   = "open_gripper"
 STATE_TRANSIT        = "transit"
 STATE_APPROACH       = "approach"
 STATE_CLOSE_GRIPPER  = "close_gripper"
+STATE_GRASP_FAILED   = "grasp_failed"
 STATE_LIFT           = "lift"
 STATE_PLACE_HOVER    = "place_hover"
 STATE_PLACE_DOWN     = "place_down"
@@ -134,6 +135,8 @@ class VisionController:
         self._grasp_target      = None
         self._grasp_yaw         = 0.0
         self._keep_out          = None
+        self._place_goal        = None
+        self.last_place_ok      = False
         self._external_command  = None
         self._external_target   = None
 
@@ -484,6 +487,24 @@ class VisionController:
                     np.linalg.norm(c['position'][:2] - self._keep_out) > 0.06)
         return [c for c in detected if allowed(c)]
 
+    def _verify_placed(self):
+        """놓은 자리의 높이를 depth로 재서 큐브가 실제로 그 층에 있는지 확인"""
+        _, depth = self._get_frames()
+        if depth is None:
+            return False
+        top = self._place_goal + np.array([0.0, 0.0, CUBE_HALF])
+        rel = self._cam_rot.T @ (top - self._cam_pos)
+        u   = int(self.cx + self.fx * rel[0] / -rel[2])
+        v   = int(self.cy - self.fy * rel[1] / -rel[2])
+        if not (5 <= u < CAM_RES_W - 5 and 5 <= v < CAM_RES_H - 5):
+            print("[Vision] 놓은 위치가 카메라 밖이라 확인 불가")
+            return False
+        measured = self._cam_pos[2] - float(np.median(depth[v-5:v+6, u-5:u+6]))
+        ok = abs(measured - top[2]) < TOP_Z_TOL
+        print(f"[Vision] 놓은 높이 확인: 측정 {measured:.3f}m / 기대 {top[2]:.3f}m "
+              f"{'✅' if ok else '❌'}")
+        return ok
+
     def _log_errors(self, detected):
         """[평가 전용] 시뮬레이터 정답과 비교해 오차를 출력한다. 제어에는 쓰지 않는다."""
         for c in detected:
@@ -682,6 +703,8 @@ class VisionController:
         print(f"[Vision] Stack={stack_index} | 목표={cube_goal.round(3)}")
 
         transit, self._down_path, _ = plan
+        self._place_goal   = cube_goal
+        self.last_place_ok = False
         self._publish_stack_status(f"placing_layer_{stack_index}")
         self.start_time = time.time()
         self._enter(STATE_PLACE_HOVER, transit)
@@ -733,16 +756,21 @@ class VisionController:
                 width = self._finger_width()
                 if not GRASP_WIDTH[0] < width < GRASP_WIDTH[1]:
                     print(f"[Vision] 손가락 폭 {width*1000:.0f}mm → 큐브를 쥐지 못함")
-                    self._on_grasp_failed()
+                    self._enter(STATE_GRASP_FAILED, self._down_path[::-1])
                     return
                 if not attach_cube_to_ee(self.current_cube_index):
-                    self._on_grasp_failed()
+                    self._enter(STATE_GRASP_FAILED, self._down_path[::-1])
                     return
                 self.cube_attached = True
                 # 여닫는 축으로는 손가락이 큐브를 중앙에 맞추므로 0
                 offset = rot_z(self._grasp_yaw).T @ (self._grasp_target - get_grasp_center())
                 self._cube_offset = np.array([offset[0], 0.0, offset[2]])
                 self._enter(STATE_LIFT, self._down_path[::-1])
+
+        elif self.state == STATE_GRASP_FAILED:
+            # 주변 큐브를 쓸지 않도록 손가락을 열고 수직으로 빠진 뒤 재시도
+            if self._follow(FINGER_OPEN):
+                self._on_grasp_failed()
 
         elif self.state == STATE_LIFT:
             if self._follow(FINGER_CLOSED):
@@ -780,7 +808,8 @@ class VisionController:
                 elapsed = time.time() - self.start_time
                 self.performance['place_times'].append(elapsed)
                 print(f"[Phase 3] ✓ Place complete ({elapsed:.2f}s)")
-                self._publish_stack_status("idle")
+                self.last_place_ok = self._verify_placed()
+                self._publish_stack_status("idle" if self.last_place_ok else "place_failed")
                 self._enter(STATE_IDLE)
 
     # ------------------------------------------------------------------ #

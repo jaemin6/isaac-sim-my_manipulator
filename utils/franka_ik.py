@@ -23,6 +23,11 @@ HOME_ARM = np.array([0.0, -1.5, 0.0, -2.5, 0.0, 1.5, 0.785])
 VIA_RADIUS = 0.30
 SAFE_Z     = 0.74
 
+CLIMB_STEP      = 0.005  # 수직 경로를 만드는 간격 (m)
+MAX_IK_JUMP     = 0.15   # 한 간격에서 이보다 크게 변하면 다른 자세로 튄 것 (rad)
+REACH_MARGIN    = 0.02   # 팔이 다 펴지는 특이점에서 이만큼 아래까지만 사용 (m)
+MIN_CLIMB       = 0.05   # 목표 위로 최소한 확보할 높이 (m)
+
 MAX_JOINT_SPEED = 0.02   # 이동 구간의 평균 관절 속도 상한 (rad/스텝)
 
 
@@ -59,14 +64,23 @@ class FrankaIK:
         return self.solve([VIA_RADIUS * np.cos(azimuth),
                            VIA_RADIUS * np.sin(azimuth), SAFE_Z], yaw, warm_start)
 
-    def _above(self, goal, yaw):
-        """goal 바로 위에서 닿을 수 있는 가장 높은 점. (위치, 관절각) 또는 None."""
-        for z in np.arange(SAFE_Z, goal[2] + 0.02, -0.01):
-            p = np.array([goal[0], goal[1], z])
-            q = self.solve(p, yaw)
-            if q is not None:
-                return p, q
-        return None
+    def _climb(self, goal, yaw):
+        """
+        goal에서 시작해 수직으로 올라가는 연속 관절 경로.
+        위에서 내려오며 풀면 특이점 근처에서 IK가 다른 팔 자세로 튈 수 있어
+        아래에서 위로, 직전 해를 이어받으며 푼다. 충분히 못 올라가면 None.
+        """
+        q = self.solve(goal, yaw)
+        if q is None:
+            return None
+        path = [q]
+        for z in np.arange(goal[2] + CLIMB_STEP, SAFE_Z, CLIMB_STEP):
+            q = self.solve([goal[0], goal[1], z], yaw, warm_start=path[-1])
+            if q is None or np.max(np.abs(q - path[-1])) > MAX_IK_JUMP:
+                path = path[:-int(REACH_MARGIN / CLIMB_STEP)]
+                break
+            path.append(q)
+        return path if (len(path) - 1) * CLIMB_STEP >= MIN_CLIMB else None
 
     def plan_reach(self, q_now, goal, yaws=(0.0,), down_steps=120):
         """
@@ -79,13 +93,13 @@ class FrankaIK:
         if via_a is None:
             return None
         for yaw in yaws:
-            above = self._above(goal, yaw)
-            if above is None:
+            climb = self._climb(goal, yaw)
+            if climb is None:
                 continue
-            via_b = self._via(np.arctan2(goal[1], goal[0]), yaw, warm_start=above[1])
-            down  = self.line(above[1], above[0], goal, yaw, down_steps)
-            if via_b is None or down is None:
+            via_b = self._via(np.arctan2(goal[1], goal[0]), yaw)
+            if via_b is None:
                 continue
+            down = resample(climb[::-1], down_steps)
             transit = np.concatenate([
                 joint_path(q_now, via_a, 60),
                 joint_path(via_a, via_b, 60),
@@ -114,16 +128,13 @@ class FrankaIK:
         return np.concatenate([joint_path(q_now, via, 60),
                                joint_path(via, HOME_ARM, 60)])
 
-    def line(self, q_start, p_start, p_end, yaw, steps):
-        """p_start → p_end 직선 경로의 관절 궤적 (steps, 7). 해가 없으면 None."""
-        p_start, p_end = np.asarray(p_start, float), np.asarray(p_end, float)
-        traj, q = [], np.asarray(q_start, dtype=float)[:7]
-        for a in smoothstep(steps):
-            q = self.solve(p_start + a * (p_end - p_start), yaw, warm_start=q)
-            if q is None:
-                return None
-            traj.append(q)
-        return np.array(traj)
+
+def resample(path, steps):
+    """등간격 관절 경로를 부드러운 가감속의 steps개 점으로 다시 나눈다."""
+    path = np.asarray(path)
+    at   = smoothstep(steps) * (len(path) - 1)
+    return np.stack([np.interp(at, np.arange(len(path)), path[:, k])
+                     for k in range(path.shape[1])], axis=1)
 
 
 def wrap_pi(a):

@@ -365,6 +365,9 @@ class UnifiedController:
 
             if self.current_phase == 3 and self.phase3.abort_requested:
                 continue
+            if self.current_phase == 3 and not self.phase3.last_place_ok:
+                print("[Stack] ❌ 큐브가 제자리에 없음 (스택이 무너졌거나 떨어뜨림) → 종료")
+                break
             placed_cubes.add(grabbed_index)
             layer += 1
             print(f"[Stack] ✓ Cube_{grabbed_index} placed at "
