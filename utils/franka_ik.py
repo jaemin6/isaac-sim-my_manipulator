@@ -29,6 +29,7 @@ REACH_MARGIN    = 0.02   # 팔이 다 펴지는 특이점에서 이만큼 아래
 MIN_CLIMB       = 0.05   # 목표 위로 최소한 확보할 높이 (m)
 
 MAX_JOINT_SPEED = 0.02   # 이동 구간의 평균 관절 속도 상한 (rad/스텝)
+CARRY_SPEED     = 0.01   # 큐브를 들고 있을 때의 상한
 
 
 def down_quat(yaw):
@@ -82,7 +83,8 @@ class FrankaIK:
             path.append(q)
         return path if (len(path) - 1) * CLIMB_STEP >= MIN_CLIMB else None
 
-    def plan_reach(self, q_now, goal, yaws=(0.0,), down_steps=120):
+    def plan_reach(self, q_now, goal, yaws=(0.0,), down_steps=120,
+                   max_speed=MAX_JOINT_SPEED):
         """
         현재 자세 → 안전 경유점 → goal 위 → goal 수직 하강.
         yaws는 선호 순서대로 시도한다.
@@ -101,9 +103,9 @@ class FrankaIK:
                 continue
             down = resample(climb[::-1], down_steps)
             transit = np.concatenate([
-                joint_path(q_now, via_a, 60),
-                joint_path(via_a, via_b, 60),
-                joint_path(via_b, down[0], 60)])
+                joint_path(q_now, via_a, 60, max_speed),
+                joint_path(via_a, via_b, 60, max_speed),
+                joint_path(via_b, down[0], 60, max_speed)])
             return transit, down, yaw
         return None
 
@@ -146,10 +148,10 @@ def smoothstep(steps):
     return 3 * t**2 - 2 * t**3
 
 
-def joint_path(q_start, q_end, min_steps):
+def joint_path(q_start, q_end, min_steps, max_speed=MAX_JOINT_SPEED):
     """관절 보간. 많이 움직일수록 스텝을 늘려 속도를 제한한다."""
     q_start, q_end = np.asarray(q_start, float)[:7], np.asarray(q_end, float)[:7]
-    steps = max(min_steps, int(np.ceil(np.max(np.abs(q_end - q_start)) / MAX_JOINT_SPEED)))
+    steps = max(min_steps, int(np.ceil(np.max(np.abs(q_end - q_start)) / max_speed)))
     return np.array([q_start + a * (q_end - q_start) for a in smoothstep(steps)])
 
 

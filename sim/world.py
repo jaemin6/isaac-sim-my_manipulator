@@ -14,12 +14,30 @@ World Setup v13 - OmniGraph 기반 ROS2 Bridge
 
 import numpy as np
 from omni.isaac.core import World
+from isaacsim.core.api.materials.physics_material import PhysicsMaterial
 from omni.isaac.core.objects import DynamicCuboid, FixedCuboid, GroundPlane
 from omni.isaac.franka import Franka
-from pxr import UsdLux, UsdGeom, Gf
+from pxr import UsdLux, UsdGeom, UsdShade, Gf
 from omni.isaac.core.utils.stage import get_current_stage
 import omni.usd
 import usdrt.Sdf
+
+
+# 마찰 계수 (정지, 운동). 접촉 시 두 재질의 평균이 적용된다.
+# Isaac 기본값은 정지 0.2 < 운동 1.0이라 쥔 물체가 서서히 흘러내린다.
+CUBE_FRICTION       = (0.6, 0.5)   # 플라스틱
+FINGER_PAD_FRICTION = (1.0, 0.9)   # 고무 패드
+
+
+def _bind_finger_pads():
+    pad = PhysicsMaterial("/World/Physics_Materials/finger_pad",
+                          static_friction=FINGER_PAD_FRICTION[0],
+                          dynamic_friction=FINGER_PAD_FRICTION[1], restitution=0.0)
+    stage = get_current_stage()
+    for side in ("left", "right"):
+        prim = stage.GetPrimAtPath(f"/World/Franka/panda_{side}finger")
+        UsdShade.MaterialBindingAPI.Apply(prim).Bind(
+            pad.material, UsdShade.Tokens.strongerThanDescendants, "physics")
 
 
 def setup_world():
@@ -58,6 +76,9 @@ def setup_world():
         [1.0, 1.0, 0.0],
     ]
     color_names = ['Red', 'Green', 'Blue', 'Yellow']
+    cube_material = PhysicsMaterial("/World/Physics_Materials/cube",
+                                    static_friction=CUBE_FRICTION[0],
+                                    dynamic_friction=CUBE_FRICTION[1], restitution=0.0)
 
     for i, (pos, color) in enumerate(zip(cube_positions, cube_colors)):
         dist = np.sqrt(pos[0]**2 + pos[1]**2)
@@ -66,11 +87,14 @@ def setup_world():
                 prim_path=f"/World/Cube_{i}", name=f"cube_{i}",
                 position=pos, scale=[0.05, 0.05, 0.05],
                 mass=0.1,  # 1.0 → 0.1 (가벼워서 테이블 위에 안정적으로 놓임)
-                color=np.array(color)
+                color=np.array(color),
+                physics_material=cube_material
             )
         )
         print(f"  Cube_{i} ({color_names[i]}): "
               f"XY=({pos[0]:.2f},{pos[1]:+.2f}) dist={dist:.3f}m")
+
+    _bind_finger_pads()
 
     # 카메라 프림 생성 (ROS2 그래프보다 먼저)
     _create_camera_prim()

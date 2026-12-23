@@ -99,7 +99,7 @@ def main():
     ctrl.current_phase = 3
     ctrl.phase3_calibrated = True
     render_only_for_camera(world, ctrl)
-    slips = []
+    slips, offsets = [], []
     track_slip(vision, slips)
     rng = np.random.default_rng(args.seed)
 
@@ -119,6 +119,13 @@ def main():
             for _ in range(60):
                 world.step(render=True)
             stacked.append(count_stacked())
+            if stacked[-1] == total:
+                offsets += [np.linalg.norm(get_cube_pose(i)[0][:2] - STACK_TARGET_XY)
+                            for i in range(total)]
+            if stacked[-1] < total:
+                for i, color in enumerate(COLOR_ORDER):
+                    p, y = get_cube_pose(i)
+                    print(f"[Eval]   {color}: {p.round(4)} yaw={np.degrees(square_yaw(y)):.1f}°")
             print(f"[Eval] trial {t}: {stacked[-1]}/{total} 스택", flush=True)
 
     print(f"[Eval] seed={args.seed} 감지 {found}/{args.trials * total}")
@@ -128,6 +135,8 @@ def main():
     if slips:
         print(f"[Eval] 손 안에서 미끄러짐 평균 {np.mean(slips)*1000:.1f} / 최대 {np.max(slips)*1000:.1f} mm, "
               f"놓침 {vision.performance['drops']}회")
+    if offsets:
+        print(f"[Eval] 쌓인 위치 오차 평균 {np.mean(offsets)*1000:.1f} / 최대 {np.max(offsets)*1000:.1f} mm (기준 10mm)")
     if stacked:
         print(f"[Eval] 스택 성공 {sum(stacked)}/{args.trials * total}", flush=True)
 

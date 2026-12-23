@@ -39,7 +39,7 @@ from cube_utils import (
     get_grasp_center,
 )
 from franka_ik import (
-    FrankaIK, with_fingers, HOME_ARM, FINGER_OPEN,
+    FrankaIK, with_fingers, HOME_ARM, FINGER_OPEN, CARRY_SPEED,
 )
 
 # ── 상태 ──────────────────────────────────────────────────────────────
@@ -717,7 +717,8 @@ class VisionController:
         plan = None
         for yaw in self.ik.rank_square_yaws(cube_goal, 0.0):
             goal = cube_goal - rot_z(yaw) @ self._cube_offset
-            plan = self.ik.plan_reach(self._arm_joints(), goal, [yaw], down_steps=150)
+            plan = self.ik.plan_reach(self._arm_joints(), goal, [yaw], down_steps=150,
+                                      max_speed=CARRY_SPEED)
             if plan is not None:
                 break
         if plan is None:
