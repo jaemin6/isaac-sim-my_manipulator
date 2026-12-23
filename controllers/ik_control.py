@@ -19,7 +19,7 @@ sys.path.insert(0, utils_dir)
 
 import numpy as np
 import time
-from omni.isaac.core.utils.rotations import euler_angles_to_quat
+from omni.isaac.core.utils.types import ArticulationAction
 
 # 프로젝트 루트를 Python 경로에 추가
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -30,8 +30,10 @@ from cube_utils import (
     get_cube_position,
     find_nearest_cube,
     attach_cube_to_ee,
-    detach_cube
+    detach_cube,
+    get_grasp_center
 )
+from franka_ik import FrankaIK, with_fingers, FINGER_OPEN, FINGER_CLOSED
 
 
 class IKController:
@@ -40,6 +42,7 @@ class IKController:
     def __init__(self, franka, world):
         self.franka = franka
         self.world = world
+        self.ik = None
         
         # 상태
         self.gripper_closed = False
@@ -55,57 +58,28 @@ class IKController:
         
         print("[Phase 2] IK Control initialized")
     
-    def move_to_position(self, target_position, steps=150):
-        """
-        IK를 사용해서 목표 위치로 이동
-        (현재는 간단한 joint interpolation 사용)
-        
-        Args:
-            target_position (np.array): 목표 위치 [x, y, z]
-            steps (int): 이동 스텝 수
-        
-        Returns:
-            float: 위치 오차
-        """
-        from omni.isaac.core.utils.types import ArticulationAction
-        
-        print(f"[IK] Moving to: ({target_position[0]:.2f}, {target_position[1]:.2f}, {target_position[2]:.2f})")
-        
-        # 목표 방향 계산
-        angle = np.arctan2(target_position[1], target_position[0])
-        
-        # 높이에 따른 joint 값 추정 (간단한 휴리스틱)
-        height_diff = target_position[2] - 0.5  # 테이블 기준
-        
-        # 목표 joint angles (경험적 값)
-        target_joints = np.array([
-            angle,           # base rotation
-            -0.5 - height_diff * 1.5,  # shoulder
-            0.0,
-            -2.0 - height_diff * 2.0,  # elbow  
-            0.0,
-            1.8 + height_diff * 1.5,   # wrist
-            0.8,
-            0.04,  # gripper
-            0.04
-        ])
-        
-        # 부드러운 이동
-        for _ in range(steps):
-            try:
-                self.franka.get_articulation_controller().apply_action(
-                    ArticulationAction(joint_positions=target_joints)
-                )
-            except:
-                pass
+    def _run(self, traj, target_position):
+        """관절 궤적을 실행하고 그리퍼 중심의 최종 위치 오차(m)를 반환"""
+        finger = FINGER_CLOSED if self.gripper_closed else FINGER_OPEN
+        controller = self.franka.get_articulation_controller()
+        for q in traj:
+            controller.apply_action(
+                ArticulationAction(joint_positions=with_fingers(q, finger)))
             self.world.step(render=True)
-        
-        # 최종 오차 계산
-        final_pos, _ = self.franka.end_effector.get_world_pose()
-        error = np.linalg.norm(final_pos - target_position)
+        for _ in range(30):
+            self.world.step(render=True)
+        error = np.linalg.norm(get_grasp_center() - target_position)
         print(f"[IK] Position error: {error*1000:.2f} mm")
-        
         return error
+    
+    def _plan(self, target_position):
+        """목표까지의 (이동, 수직 하강) 관절 궤적. 도달 불가면 None."""
+        if self.ik is None:
+            self.ik = FrankaIK(self.franka)
+        plan = self.ik.plan_reach(self.franka.get_joint_positions()[:7], target_position)
+        if plan is None:
+            print(f"[IK] ❌ 도달 불가: {np.round(target_position, 3)}")
+        return plan
     
     def auto_grasp(self, cube_index=None):
         """
@@ -149,29 +123,23 @@ class IKController:
             self.world.step(render=True)
         self.gripper_closed = False
         
-        # 3. Pre-grasp: 큐브 위 10cm
-        pre_grasp_pos = cube_pos.copy()
-        pre_grasp_pos[2] += 0.10
+        # 3. IK 경로 계산 후 큐브 위로 이동
+        plan = self._plan(cube_pos)
+        if plan is None:
+            self.current_cube_index = None
+            return False
+        transit, down = plan
+        controller = self.franka.get_articulation_controller()
         
-        print("[IK] Step 2/4: Moving to pre-grasp (10cm above)...")
-        error1 = self.move_to_position(pre_grasp_pos, steps=200)
-        print(f"  Position error: {error1*1000:.2f} mm")
-        
-        # 안정화
-        for _ in range(30):
+        print("[IK] Step 2/4: Moving above cube...")
+        for q in transit:
+            controller.apply_action(
+                ArticulationAction(joint_positions=with_fingers(q, FINGER_OPEN)))
             self.world.step(render=True)
         
-        # 4. Approach: 큐브 바로 위 (2cm)
-        approach_pos = cube_pos.copy()
-        approach_pos[2] += 0.02
-        
-        print("[IK] Step 3/4: Approaching cube (2cm above)...")
-        error2 = self.move_to_position(approach_pos, steps=100)
-        print(f"  Position error: {error2*1000:.2f} mm")
-        
-        # 안정화
-        for _ in range(20):
-            self.world.step(render=True)
+        # 4. Approach: 손가락 사이 중심을 큐브 중심에 맞춘다
+        print("[IK] Step 3/4: Approaching cube...")
+        error = self._run(down, cube_pos)
         
         # 5. 그리퍼 닫기
         print("[IK] Step 4/4: Closing gripper...")
@@ -185,27 +153,28 @@ class IKController:
             self.world.step(render=True)
         
         # 6. Attach cube
-        attach_cube_to_ee(cube_index)
+        if not attach_cube_to_ee(cube_index):
+            print("[Phase 2] ❌ Grasp 실패")
+            self.current_cube_index = None
+            return False
         self.cube_attached = True
         
-        # 7. Lift: 15cm 위로
-        lift_pos = approach_pos.copy()
-        lift_pos[2] += 0.15
-        
+        # 7. Lift: 내려온 경로를 그대로 되돌아 올라간다
         print("[IK] Lifting cube...")
-        error3 = self.move_to_position(lift_pos, steps=150)
-        print(f"  Position error: {error3*1000:.2f} mm")
+        for q in down[::-1]:
+            controller.apply_action(
+                ArticulationAction(joint_positions=with_fingers(q, FINGER_CLOSED)))
+            self.world.step(render=True)
         
         # 성능 기록
         elapsed = time.time() - start_time
-        avg_error = (error1 + error2 + error3) / 3
         
         self.performance['grasp_times'].append(elapsed)
-        self.performance['position_errors'].append(avg_error)
+        self.performance['position_errors'].append(error)
         
         print(f"\n[Phase 2] ✓ Grasp Complete!")
         print(f"  Time: {elapsed:.2f}s")
-        print(f"  Avg Position Error: {avg_error*1000:.2f} mm\n")
+        print(f"  Position Error: {error*1000:.2f} mm\n")
         
         return True
     
@@ -228,25 +197,22 @@ class IKController:
         print("\n[Phase 2: IK] Place starting...")
         print(f"  Target: ({target_position[0]:.3f}, {target_position[1]:.3f}, {target_position[2]:.3f})")
         
-        # 1. Hover: 목표 위 10cm
-        hover_pos = target_position.copy()
-        hover_pos[2] += 0.10
+        # 1~2. 목표 위로 이동 후 바로 위 5mm까지 수직 하강
+        place_pos = np.asarray(target_position, dtype=float) + np.array([0.0, 0.0, 0.005])
+        plan = self._plan(place_pos)
+        if plan is None:
+            return False
+        transit, down = plan
+        controller = self.franka.get_articulation_controller()
         
         print("[IK] Step 1/4: Moving to hover...")
-        self.move_to_position(hover_pos, steps=200)
-        
-        for _ in range(30):
+        for q in transit:
+            controller.apply_action(
+                ArticulationAction(joint_positions=with_fingers(q, FINGER_CLOSED)))
             self.world.step(render=True)
-        
-        # 2. Lower: 목표 위 2cm
-        place_pos = target_position.copy()
-        place_pos[2] += 0.02
         
         print("[IK] Step 2/4: Lowering to place height...")
-        self.move_to_position(place_pos, steps=100)
-        
-        for _ in range(30):
-            self.world.step(render=True)
+        self._run(down, place_pos)
         
         # 3. Detach cube
         print("[IK] Step 3/4: Releasing cube...")
@@ -263,12 +229,12 @@ class IKController:
             self.world.step(render=True)
         self.gripper_closed = False
         
-        # 5. Retreat: 높이 올리기 (충돌 방지!)
-        retreat_pos = place_pos.copy()
-        retreat_pos[2] += 0.20  # 20cm 위로! (기존 15cm)
-        
+        # 5. Retreat: 수직으로 빠져 스택과의 충돌을 막는다
         print("[IK] Step 4/4: Retreating...")
-        self.move_to_position(retreat_pos, steps=120)
+        for q in down[::-1]:
+            controller.apply_action(
+                ArticulationAction(joint_positions=with_fingers(q, FINGER_OPEN)))
+            self.world.step(render=True)
         
         elapsed = time.time() - start_time
         self.performance['place_times'].append(elapsed)

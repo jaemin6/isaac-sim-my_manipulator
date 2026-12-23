@@ -32,21 +32,18 @@ from controllers.vision_control import VisionController
 from cube_utils import get_all_cubes
 
 
-STACK_TARGET_XY = (0.50, 0.00)
-STACK_BASE_Z    = 0.52
+STACK_TARGET_XY = (0.40, 0.00)  # 0.50에서는 4층 위로 팔이 닿지 않는다
+STACK_BASE_Z    = 0.525   # 테이블 위 큐브 중심 높이
 CUBE_HEIGHT     = 0.05
 
 
 class UnifiedController:
     """모든 Phase를 통합한 컨트롤러"""
 
-    def __init__(self, franka, world, camera=None):
-        self.franka = franka
-        self.world  = world
-        # camera 객체를 클래스 변수로 저장
-        self.camera = camera 
-
-        self.ros2_bridge = {'enabled': False}
+    def __init__(self, franka, world, ros2_bridge=None):
+        self.franka      = franka
+        self.world       = world
+        self.ros2_bridge = ros2_bridge or {'enabled': False}
 
         import omni.kit.app
         self.app = omni.kit.app.get_app()
@@ -54,9 +51,7 @@ class UnifiedController:
         self.phase1 = JointController(franka, world)
         self.phase2 = IKController(franka, world)
 
-        # 2. VisionController(phase3)를 생성할 때 camera를 넘겨줍니다.
-        # 기존에 ros2_bridge를 넣던 자리에 camera를 넣으세요.
-        self.phase3 = VisionController(franka, world, self.camera)
+        self.phase3 = VisionController(franka, world, self.ros2_bridge)
 
         self.phase3_calibrated = False
         self.current_phase     = 1
@@ -281,23 +276,28 @@ class UnifiedController:
                 print("[Warning] Calibration failed. Trying anyway...")
 
         placed_cubes = set()
+        layer        = 0
+        self.phase3.abort_requested = False
 
         for stack_i in range(num_cubes):
+            if self.phase3.abort_requested:
+                print("[Stack] 중단 요청 → 종료")
+                break
             print(f"\n--- Cube {stack_i + 1}/{num_cubes} ---")
 
-            target_z             = STACK_BASE_Z + stack_i * CUBE_HEIGHT
+            target_z             = STACK_BASE_Z + layer * CUBE_HEIGHT
             self.target_position = np.array([
                 STACK_TARGET_XY[0], STACK_TARGET_XY[1], target_z])
-            print(f"[Target] Stack layer {stack_i + 1}: "
+            print(f"[Target] Stack layer {layer + 1}: "
                   f"XY=({STACK_TARGET_XY[0]:.2f}, {STACK_TARGET_XY[1]:.2f}), "
                   f"Z={target_z:.3f}m")
             self.update_target_marker()
 
             # ── GRASP ─────────────────────────────────────────────
             if self.current_phase == 1:
-                success = self.phase1.auto_grasp()
+                success = self.phase1.auto_grasp(cube_index=cubes[stack_i]['index'])
             elif self.current_phase == 2:
-                success = self.phase2.auto_grasp()
+                success = self.phase2.auto_grasp(cube_index=cubes[stack_i]['index'])
             elif self.current_phase == 3:
                 success = self.phase3.auto_grasp(exclude_cubes=placed_cubes)
             else:
@@ -320,20 +320,22 @@ class UnifiedController:
                     print(f"[Warning] Grasp 실패 (cube not attached)")
                     continue
 
-                placed_cubes.add(grabbed_index)
-                print(f"[Stack] Cube_{grabbed_index} 집음. "
-                      f"제외 목록: {placed_cubes}")
+                print(f"[Stack] Cube_{grabbed_index} 집음")
             else:
+                grabbed_index = cubes[stack_i]['index']
                 for _ in range(20):
                     self.world.step(render=True)
 
             # ── PLACE ─────────────────────────────────────────────
             if self.current_phase == 1:
-                self.phase1.place(self.target_position)
+                placed = self.phase1.place(self.target_position)
             elif self.current_phase == 2:
-                self.phase2.place(self.target_position)
-            elif self.current_phase == 3:
-                self.phase3.place(self.target_position, stack_index=stack_i)
+                placed = self.phase2.place(self.target_position)
+            else:
+                placed = self.phase3.place(self.target_position, stack_index=layer)
+            if not placed:
+                print("[Warning] Place 실패 → 스태킹 중단")
+                break
 
             # ── PLACE 완료 대기 ────────────────────────────────────
             if self.current_phase == 3:
@@ -345,11 +347,15 @@ class UnifiedController:
                 for _ in range(30):
                     self.world.step(render=True)
 
-            print(f"[Stack] ✓ Cube {stack_i + 1} placed at "
-                  f"layer {stack_i + 1} (Z={target_z:.3f}m)")
+            if self.current_phase == 3 and self.phase3.abort_requested:
+                continue
+            placed_cubes.add(grabbed_index)
+            layer += 1
+            print(f"[Stack] ✓ Cube_{grabbed_index} placed at "
+                  f"layer {layer} (Z={target_z:.3f}m)")
 
         print(f"\n{'='*60}")
-        print(f"✓ STACKING COMPLETE - "
+        print(f"STACKING 종료 - "
               f"{len(placed_cubes)}/{num_cubes} cubes stacked!")
         print(f"{'='*60}\n")
 
@@ -420,8 +426,26 @@ class UnifiedController:
             self.phase1.update()
         elif self.current_phase == 2:
             self.phase2.update()
-        elif self.current_phase == 3:
-            self.phase3.update()
+        # ROS2 명령(start/stop/target_pose)은 어떤 모드에서든 받아야 하므로 항상 호출
+        self.phase3.update()
+        self._handle_ros2_requests()
+
+    def _handle_ros2_requests(self):
+        if self.pending_action is not None or self.phase3.is_busy():
+            return
+        if self.phase3.take_start_command():
+            print("[ROS2] start → Phase 3 스태킹 시작")
+            self.current_phase  = 3
+            self.pending_action = 'multi'
+            return
+        target = self.phase3.take_external_target()
+        if target is None:
+            return
+        self.target_position = target
+        self.update_target_marker()
+        if self.phase3.cube_attached:
+            self.current_phase  = 3
+            self.pending_action = 'place'
 
     def shutdown(self):
         """종료 시 ROS2 노드 정리"""

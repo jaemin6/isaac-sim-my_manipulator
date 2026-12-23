@@ -117,6 +117,7 @@ def setup_camera():
         position=CAM_POSITION,
         look_at=CAM_LOOK_AT,
         focal_length=CAM_FOCAL,
+        clipping_range=(0.05, 100.0),  # 기본 near=1.0m면 가까운 큐브/상판이 잘린다
     )
     rp = rep.create.render_product(rep_cam, (IMG_W, IMG_H))
 

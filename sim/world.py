@@ -9,6 +9,7 @@ World Setup v13 - OmniGraph 기반 ROS2 Bridge
   /isaac/rgb
   /isaac/depth
   /isaac/camera_info
+  /tf_static (world → camera_frame)
 """
 
 import numpy as np
@@ -99,7 +100,10 @@ def _create_camera_prim():
     탑다운 카메라 프림 생성
     Isaac Sim Z-up 좌표계 기준:
       - 위치: X=0.5(테이블 중앙), Y=0, Z=1.5(위)
-      - 아래를 내려다보는 회전: X=-90도 (카메라 -Z 방향이 월드 -Z)
+      - USD 카메라는 회전이 없을 때 이미 월드 -Z(아래)를 본다.
+        X=-90도를 주면 수평(-Y)을 보게 되므로 Z축 회전만 준다.
+      - Z=90도 → 이미지 오른쪽 = 월드 +Y, 이미지 아래쪽 = 월드 +X
+    비전 컨트롤러와 ROS2 퍼블리셔가 이 카메라 하나를 함께 사용한다.
     """
     stage = get_current_stage()
     cam_path = "/World/TopCamera"
@@ -108,15 +112,17 @@ def _create_camera_prim():
     xform_api = UsdGeom.XformCommonAPI(cam_prim)
 
     xform_api.SetTranslate(Gf.Vec3d(0.5, 0.0, 1.5))
-    xform_api.SetRotate((-90, 0, 0), UsdGeom.XformCommonAPI.RotationOrderXYZ)
+    xform_api.SetRotate((0, 0, 90), UsdGeom.XformCommonAPI.RotationOrderXYZ)
 
     cam_prim.GetHorizontalApertureAttr().Set(20.955)
-    cam_prim.GetVerticalApertureAttr().Set(15.2955)
+    cam_prim.GetVerticalApertureAttr().Set(20.955 * 768 / 1024)  # fx == fy
+    # 기본 near clip은 1.0m → 1.0m 거리의 상판과 0.95m 거리의 큐브 윗면이 잘려 안 보인다
+    cam_prim.GetClippingRangeAttr().Set(Gf.Vec2f(0.05, 100.0))
     cam_prim.GetProjectionAttr().Set("perspective")
     cam_prim.GetFocalLengthAttr().Set(12.0)
     cam_prim.GetFocusDistanceAttr().Set(400)
 
-    print(f"[Setup] Camera prim: {cam_path} | pos=(0.5, 0, 1.5) | rot=(-90, 0, 0)")
+    print(f"[Setup] Camera prim: {cam_path} | pos=(0.5, 0, 1.5) | rot=(0, 0, 90)")
     return cam_path
 
 
@@ -180,21 +186,33 @@ def _create_joint_state_tf_graph(og):
                     ("ReadSimTime",    "isaacsim.core.nodes.IsaacReadSimulationTime"),
                     ("PublishJoints",  "isaacsim.ros2.bridge.ROS2PublishJointState"),
                     ("PublishTF",      "isaacsim.ros2.bridge.ROS2PublishTransformTree"),
+                    ("PublishCamTF",   "isaacsim.ros2.bridge.ROS2PublishRawTransformTree"),
                     ("Context",        "isaacsim.ros2.bridge.ROS2Context"),
                 ],
                 keys.CONNECT: [
                     ("OnPlaybackTick.outputs:tick",        "PublishJoints.inputs:execIn"),
                     ("OnPlaybackTick.outputs:tick",        "PublishTF.inputs:execIn"),
+                    ("OnPlaybackTick.outputs:tick",        "PublishCamTF.inputs:execIn"),
                     ("Context.outputs:context",            "PublishJoints.inputs:context"),
                     ("Context.outputs:context",            "PublishTF.inputs:context"),
+                    ("Context.outputs:context",            "PublishCamTF.inputs:context"),
                     ("ReadSimTime.outputs:simulationTime", "PublishJoints.inputs:timeStamp"),
                     ("ReadSimTime.outputs:simulationTime", "PublishTF.inputs:timeStamp"),
+                    ("ReadSimTime.outputs:simulationTime", "PublishCamTF.inputs:timeStamp"),
                 ],
                 keys.SET_VALUES: [
                     ("PublishJoints.inputs:topicName",  "/joint_states"),
                     ("PublishJoints.inputs:targetPrim", ["/World/Franka"]),
                     ("PublishTF.inputs:topicName",      "/tf"),
                     ("PublishTF.inputs:targetPrims",    ["/World/Franka"]),
+                    # 이미지의 frame_id(camera_frame)를 TF에 연결.
+                    # ROS optical 규약: x=오른쪽(+Y), y=아래(+X), z=정면(-Z)
+                    ("PublishCamTF.inputs:topicName",       "/tf_static"),
+                    ("PublishCamTF.inputs:staticPublisher", True),
+                    ("PublishCamTF.inputs:parentFrameId",   "world"),
+                    ("PublishCamTF.inputs:childFrameId",    "camera_frame"),
+                    ("PublishCamTF.inputs:translation",     [0.5, 0.0, 1.5]),
+                    ("PublishCamTF.inputs:rotation",        [0.70710678, 0.70710678, 0.0, 0.0]),
                 ],
             },
         )
@@ -219,15 +237,13 @@ def _create_camera_graph(og):
         render_product_path = render_product.path
 
         keys = og.Controller.Keys
-        (ros_camera_graph, _, _, _) = og.Controller.edit(
-            {
-                "graph_path": "/Graph/ROS_Camera",
-                "evaluator_name": "push",
-                "pipeline_stage": og.GraphPipelineStage.GRAPH_PIPELINE_STAGE_ONDEMAND,
-            },
+        # ONDEMAND로 한 번만 실행하면 이후 world.reset()에서 퍼블리셔가 해제된 뒤
+        # 복구되지 않으므로, 재생 중 매 프레임 실행되는 execution 그래프를 쓴다.
+        og.Controller.edit(
+            {"graph_path": "/Graph/ROS_Camera", "evaluator_name": "execution"},
             {
                 keys.CREATE_NODES: [
-                    ("OnTick",            "omni.graph.action.OnTick"),
+                    ("OnTick",            "omni.graph.action.OnPlaybackTick"),
                     ("cameraHelperRgb",   "isaacsim.ros2.bridge.ROS2CameraHelper"),
                     ("cameraHelperInfo",  "isaacsim.ros2.bridge.ROS2CameraInfoHelper"),
                     ("cameraHelperDepth", "isaacsim.ros2.bridge.ROS2CameraHelper"),
@@ -253,7 +269,6 @@ def _create_camera_graph(og):
             },
         )
 
-        og.Controller.evaluate_sync(ros_camera_graph)
         print("[ROS2] ✓ /isaac/rgb, /isaac/depth, /isaac/camera_info")
         print(f"[ROS2]   render_product: {render_product_path}")
 

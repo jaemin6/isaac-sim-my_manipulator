@@ -9,14 +9,19 @@ get_cube_position():
     → 큐브가 어디로 이동했든 실제 위치 반환
     → fallback: USD current_time → timecode=0
 
-attach_cube_to_ee() [v4 유지]:
-  - RigidPrim API로 실시간 transform 읽기
+attach_cube_to_ee():
+  - RigidPrim API로 큐브/panda_hand 실시간 transform 읽기
+  - 그리퍼 중심이 큐브에서 멀면 attach 거부
   - velocity 리셋으로 snap 방지
 """
 
 import numpy as np
 from pxr import UsdGeom, UsdPhysics, Gf
 from omni.isaac.core.utils.stage import get_current_stage
+
+HAND_PATH           = "/World/Franka/panda_hand"
+HAND_TO_GRASP_Z     = 0.10    # panda_hand 원점 → 손가락 사이 중심
+MAX_ATTACH_DISTANCE = 0.02    # 이보다 멀면 "집지 못한 것"으로 판정
 
 
 # ------------------------------------------------------------------ #
@@ -129,8 +134,9 @@ def _get_usd_world_pose(prim, label=""):
     for tc in [current_time, 0.0]:
         try:
             mat = _gf_matrix_to_np(xform.ComputeLocalToWorldTransform(tc))
-            pos = mat[:3, 3]
-            rot = mat[:3, :3]
+            # USD(Gf) 행렬은 row-vector 규약: 이동은 마지막 행, 회전은 전치
+            pos = mat[3, :3]
+            rot = mat[:3, :3].T
             if abs(np.linalg.det(rot) - 1.0) < 0.1:
                 return pos, rot
         except Exception:
@@ -237,54 +243,42 @@ def _reset_rigid_body_velocity(cube_prim):
 #  attach_cube_to_ee
 # ------------------------------------------------------------------ #
 
+def get_grasp_center():
+    """손가락 사이 중심의 월드 위치. (panda_hand 원점이 아님)"""
+    hand_pos, hand_rot = _get_rigid_world_pose(HAND_PATH)
+    if hand_pos is None:
+        return None
+    return hand_pos + hand_rot @ np.array([0.0, 0.0, HAND_TO_GRASP_Z])
+
+
 def attach_cube_to_ee(cube_index):
-    stage = get_current_stage()
+    """
+    큐브를 panda_hand에 FixedJoint로 고정한다.
+    그리퍼가 실제로 큐브 위치에 있을 때만 성공하며, 아니면 False.
+    """
+    stage     = get_current_stage()
     cube_path = f"/World/Cube_{cube_index}"
-    ee_path   = "/World/Franka/panda_hand"
-
     cube_prim = stage.GetPrimAtPath(cube_path)
-    ee_prim   = stage.GetPrimAtPath(ee_path)
-
     if not cube_prim or not cube_prim.IsValid():
         print(f"[Error] Cube_{cube_index} not found")
         return False
-    if not ee_prim or not ee_prim.IsValid():
-        print(f"[Error] End effector not found")
-        return False
 
-    # ── 큐브: RigidPrim으로 읽기 ──
+    # franka.end_effector는 panda_rightfinger이므로, joint를 거는 panda_hand를 직접 읽는다.
     cube_pos, cube_rot = _get_rigid_world_pose(cube_path)
-
-    # ── EE: Franka articulation API로 읽기 ──
-    try:
-        from omni.isaac.franka import Franka
-        franka_prim = Franka(prim_path="/World/Franka", name="franka_temp")
-        ee_pos_raw, ee_quat_raw = franka_prim.end_effector.get_world_pose()
-        ee_pos = np.array(ee_pos_raw, dtype=float)
-        ee_rot = _quat_wxyz_to_rotation_matrix(np.array(ee_quat_raw, dtype=float))
-        print(f"[Cube] ✅ EE via Franka API")
-        print(f"[Cube] ee_pos = {ee_pos.round(4)}, trace={np.trace(ee_rot):.3f}")
-    except Exception as e:
-        print(f"[Cube] Franka API 실패: {e} → USD fallback")
-        ee_pos, ee_rot = _get_usd_world_pose(ee_prim, "ee")
-
-    if cube_pos is None or ee_pos is None:
-        print(f"[Error] pose 읽기 실패")
+    hand_pos, hand_rot = _get_rigid_world_pose(HAND_PATH)
+    if cube_pos is None or hand_pos is None:
+        print("[Error] pose 읽기 실패")
         return False
 
-    print(f"[Cube] cube_world_pos = {cube_pos.round(4)}")
-    print(f"[Cube] ee_world_pos   = {ee_pos.round(4)}")
-    print(f"[Cube] cube rot_trace = {np.trace(cube_rot):.3f}")
-    print(f"[Cube] ee   rot_trace = {np.trace(ee_rot):.3f}")
+    grasp_center = hand_pos + hand_rot @ np.array([0.0, 0.0, HAND_TO_GRASP_Z])
+    distance = np.linalg.norm(cube_pos - grasp_center)
+    if distance > MAX_ATTACH_DISTANCE:
+        print(f"[Cube] ❌ 그리퍼 중심-큐브 거리 {distance*1000:.0f}mm "
+              f"> {MAX_ATTACH_DISTANCE*1000:.0f}mm → attach 취소")
+        return False
 
-    rel_pos = ee_rot.T @ (cube_pos - ee_pos)
-    rel_rot = ee_rot.T @ cube_rot
-
-    trace = np.trace(rel_rot)
-    if trace < 2.5:
-        print(f"[Cube] ⚠️  rot_trace={trace:.3f} (정상=~3.0)")
-    else:
-        print(f"[Cube] ✅ rot_trace={trace:.3f}")
+    rel_pos = hand_rot.T @ (cube_pos - hand_pos)
+    rel_rot = hand_rot.T @ cube_rot
 
     _reset_rigid_body_velocity(cube_prim)
 
@@ -294,15 +288,14 @@ def attach_cube_to_ee(cube_index):
         stage.RemovePrim(existing.GetPath())
 
     joint = UsdPhysics.FixedJoint.Define(stage, joint_path)
-    joint.CreateBody0Rel().SetTargets([cube_prim.GetPath()])
-    joint.CreateBody1Rel().SetTargets([ee_prim.GetPath()])
+    joint.CreateBody0Rel().SetTargets([cube_path])
+    joint.CreateBody1Rel().SetTargets([HAND_PATH])
     joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
     joint.CreateLocalRot0Attr().Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
     joint.CreateLocalPos1Attr().Set(_np_to_gf_vec3f(rel_pos))
     joint.CreateLocalRot1Attr().Set(_rotation_matrix_to_quat(rel_rot))
 
-    print(f"[Cube] Attached Cube_{cube_index} | "
-          f"pos={rel_pos.round(4)}, rot_trace={trace:.3f}")
+    print(f"[Cube] ✅ Attached Cube_{cube_index} (중심 오차 {distance*1000:.1f}mm)")
     return True
 
 

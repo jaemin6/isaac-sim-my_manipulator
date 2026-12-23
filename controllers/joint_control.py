@@ -26,6 +26,7 @@ from cube_utils import (
     attach_cube_to_ee,
     detach_cube
 )
+from franka_ik import FrankaIK, with_fingers, FINGER_OPEN, FINGER_CLOSED
 
 
 class JointController:
@@ -40,6 +41,7 @@ class JointController:
         self.target_joints = franka.get_joint_positions()
         
         # 상태
+        self.ik = None
         self.gripper_closed = False
         self.cube_attached = False
         self.current_cube_index = None
@@ -104,6 +106,16 @@ class JointController:
             self.gripper_closed = True
             print("[Gripper] CLOSED")
     
+    def _run(self, traj, finger):
+        """관절 궤적을 따라간 뒤 안정화. update()가 마지막 자세를 유지한다."""
+        for q in traj:
+            self.controller.apply_action(
+                ArticulationAction(joint_positions=with_fingers(q, finger)))
+            self.world.step(render=True)
+        for _ in range(30):
+            self.world.step(render=True)
+        self.target_joints = with_fingers(traj[-1], finger)
+    
     def auto_grasp(self, cube_index=None):
         """
         자동 grasp (Joint angle 기반)
@@ -144,46 +156,21 @@ class JointController:
             self.world.step(render=True)
         self.gripper_closed = False
         
-        # 3. 각도 계산
-        angle = np.arctan2(cube_pos[1], cube_pos[0])
-        print(f"[Phase 1] Rotating to angle: {np.degrees(angle):.1f} deg")
-        
-        # 4. Pre-grasp pose
-        pre_grasp = np.array([
-            angle,
-            -0.5,
-            0.0,
-            -2.0,
-            0.0,
-            1.8,
-            0.8,
-            0.04,
-            0.04
-        ])
+        # 3. 목표 관절각 계산 (IK)
+        if self.ik is None:
+            self.ik = FrankaIK(self.franka)
+        plan = self.ik.plan_reach(self.franka.get_joint_positions()[:7], cube_pos)
+        if plan is None:
+            print("[Phase 1] ❌ 도달할 수 없는 위치")
+            self.current_cube_index = None
+            return False
         
         print("[Phase 1] Moving to pre-grasp...")
-        for _ in range(200):
-            try:
-                self.controller.apply_action(
-                    ArticulationAction(joint_positions=pre_grasp)
-                )
-            except:
-                pass
-            self.world.step(render=True)
-        
-        # 5. Approach
-        grasp_pose = pre_grasp.copy()
-        grasp_pose[3] -= 0.5
+        transit, down = plan
+        self._run(transit, FINGER_OPEN)
         
         print("[Phase 1] Approaching...")
-        for _ in range(100):
-            try:
-                self.controller.apply_action(
-                    ArticulationAction(joint_positions=grasp_pose)
-                )
-            except:
-                pass
-            self.world.step(render=True)
+        self._run(down, FINGER_OPEN)
         
         # 6. Close gripper
         print("[Phase 1] Closing gripper...")
@@ -196,25 +183,15 @@ class JointController:
             self.world.step(render=True)
         
         # 7. Attach
-        attach_cube_to_ee(cube_index)
+        if not attach_cube_to_ee(cube_index):
+            print("[Phase 1] ❌ Grasp 실패")
+            self.current_cube_index = None
+            return False
         self.cube_attached = True
         
         # 8. Lift
-        lift_pose = grasp_pose.copy()
-        lift_pose[1] += 0.3
-        lift_pose[3] += 0.6
-        
         print("[Phase 1] Lifting...")
-        for _ in range(150):
-            try:
-                self.controller.apply_action(
-                    ArticulationAction(joint_positions=lift_pose)
-                )
-            except:
-                pass
-            self.world.step(render=True)
-        
-        self.target_joints = lift_pose
+        self._run(down[::-1], FINGER_CLOSED)
         
         print("[Phase 1] ✓ Grasp complete!\n")
         return True
@@ -236,48 +213,19 @@ class JointController:
         print("\n[Phase 1] Place starting...")
         print(f"  Target: ({target_position[0]:.2f}, {target_position[1]:.2f}, {target_position[2]:.2f})")
         
-        # 1. 각도 계산
-        angle = np.arctan2(target_position[1], target_position[0])
-        
-        # 2. Hover pose
-        hover_pose = np.array([
-            angle,
-            -0.5,
-            0.0,
-            -2.0,
-            0.0,
-            1.8,
-            0.8,
-            0.01,
-            0.01
-        ])
+        # 1. 목표 관절각 계산 (IK)
+        goal    = np.asarray(target_position, dtype=float) + np.array([0.0, 0.0, 0.005])
+        plan = self.ik.plan_reach(self.franka.get_joint_positions()[:7], goal)
+        if plan is None:
+            print("[Phase 1] ❌ 도달할 수 없는 위치")
+            return False
         
         print("[Phase 1] Moving to hover...")
-        for _ in range(200):
-            try:
-                self.controller.apply_action(
-                    ArticulationAction(joint_positions=hover_pose)
-                )
-            except:
-                pass
-            self.world.step(render=True)
-        
-        # 3. Lower
-        place_pose = hover_pose.copy()
-        place_pose[3] -= 0.3
+        transit, down = plan
+        self._run(transit, FINGER_CLOSED)
         
         print("[Phase 1] Lowering...")
-        for _ in range(100):
-            try:
-                self.controller.apply_action(
-                    ArticulationAction(joint_positions=place_pose)
-                )
-            except:
-                pass
-            self.world.step(render=True)
-        
-        for _ in range(30):
-            self.world.step(render=True)
+        self._run(down, FINGER_CLOSED)
         
         # 4. Detach
         print("[Phase 1] Releasing cube...")
@@ -291,22 +239,9 @@ class JointController:
             self.world.step(render=True)
         self.gripper_closed = False
         
-        # 6. Retreat (높이 올라가기!)
-        retreat_pose = place_pose.copy()
-        retreat_pose[1] += 0.5  # shoulder 더 높이!
-        retreat_pose[3] += 0.8  # elbow 더 높이!
-        
+        # 6. Retreat (수직으로 빠진다)
         print("[Phase 1] Retreating...")
-        for _ in range(120):
-            try:
-                self.controller.apply_action(
-                    ArticulationAction(joint_positions=retreat_pose)
-                )
-            except:
-                pass
-            self.world.step(render=True)
-        
-        self.target_joints = retreat_pose
+        self._run(down[::-1], FINGER_OPEN)
         
         print("[Phase 1] ✓ Place complete!\n")
         return True
