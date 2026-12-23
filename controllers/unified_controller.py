@@ -289,11 +289,15 @@ class UnifiedController:
         layer        = 0
         self.phase3.abort_requested = False
 
-        for stack_i in range(num_cubes):
+        # Phase 3은 놓친 큐브를 다시 집을 수 있도록 시도 횟수에 여유를 둔다
+        attempts = num_cubes * 2 if self.current_phase == 3 else num_cubes
+        for stack_i in range(attempts):
+            if len(placed_cubes) == num_cubes:
+                break
             if self.phase3.abort_requested:
                 print("[Stack] 중단 요청 → 종료")
                 break
-            print(f"\n--- Cube {stack_i + 1}/{num_cubes} ---")
+            print(f"\n--- 시도 {stack_i + 1} ({len(placed_cubes)}/{num_cubes} 완료) ---")
 
             target_z             = STACK_BASE_Z + layer * CUBE_HEIGHT
             self.target_position = np.array([
@@ -349,6 +353,8 @@ class UnifiedController:
                 placed = self.phase2.place(self.target_position)
             else:
                 placed = self.phase3.place(self.target_position, stack_index=layer)
+            if not placed and self.current_phase == 3 and self.phase3.dropped:
+                continue
             if not placed:
                 print("[Warning] Place 실패 → 스태킹 중단")
                 break
@@ -364,6 +370,12 @@ class UnifiedController:
                     self.world.step(render=True)
 
             if self.current_phase == 3 and self.phase3.abort_requested:
+                continue
+            if self.current_phase == 3 and self.phase3.dropped:
+                if layer > 0 and not self.phase3.stack_intact(STACK_TARGET_XY, layer):
+                    print("[Stack] ❌ 떨어진 큐브에 스택이 무너짐 → 종료")
+                    break
+                print("[Stack] 떨어뜨린 큐브를 다시 찾아 시도")
                 continue
             if self.current_phase == 3 and not self.phase3.last_place_ok:
                 print("[Stack] ❌ 큐브가 제자리에 없음 (스택이 무너졌거나 떨어뜨림) → 종료")

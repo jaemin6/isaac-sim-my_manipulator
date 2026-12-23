@@ -30,7 +30,27 @@ import omni.timeline
 from sim.world import setup_world
 from controllers.unified_controller import UnifiedController, STACK_TARGET_XY
 from controllers.vision_control import COLOR_ORDER, TABLE_TOP_Z, CUBE_SCALE, square_yaw
-from cube_utils import get_cube_pose, shuffle_cubes
+from cube_utils import get_cube_pose, shuffle_cubes, _get_rigid_world_pose, HAND_PATH
+
+
+def track_slip(vision, slips):
+    """[채점용] 들어올린 순간부터 내려놓기까지 큐브가 손 안에서 밀린 거리(m)를 기록"""
+    update, start = vision.update, {}
+
+    def in_hand(i):
+        hand_pos, hand_rot = _get_rigid_world_pose(HAND_PATH)
+        return hand_rot.T @ (get_cube_pose(i)[0] - hand_pos)
+
+    def tracked():
+        before = vision.state
+        update()
+        if vision.state != before and vision.current_cube_index is not None:
+            i = vision.current_cube_index
+            if vision.state == "lift":
+                start[i] = in_hand(i)
+            elif vision.state == "place_settle":
+                slips.append(np.linalg.norm(in_hand(i) - start[i]))
+    vision.update = tracked
 
 
 def count_stacked():
@@ -79,6 +99,8 @@ def main():
     ctrl.current_phase = 3
     ctrl.phase3_calibrated = True
     render_only_for_camera(world, ctrl)
+    slips = []
+    track_slip(vision, slips)
     rng = np.random.default_rng(args.seed)
 
     total = len(COLOR_ORDER)
@@ -103,6 +125,9 @@ def main():
     if pos_err:
         print(f"[Eval] 위치 오차 평균 {np.mean(pos_err)*1000:.1f} / 최대 {np.max(pos_err)*1000:.1f} mm, "
               f"각도 오차 평균 {np.degrees(np.mean(yaw_err)):.1f} / 최대 {np.degrees(np.max(yaw_err)):.1f}°")
+    if slips:
+        print(f"[Eval] 손 안에서 미끄러짐 평균 {np.mean(slips)*1000:.1f} / 최대 {np.max(slips)*1000:.1f} mm, "
+              f"놓침 {vision.performance['drops']}회")
     if stacked:
         print(f"[Eval] 스택 성공 {sum(stacked)}/{args.trials * total}", flush=True)
 

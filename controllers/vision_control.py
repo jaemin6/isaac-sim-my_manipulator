@@ -1,6 +1,6 @@
 # controllers/vision_control.py
 """
-Phase 3: Vision-based Control v16
+Phase 3: Vision-based Control v17
 
 파이프라인:
   /World/TopCamera (RGB + Depth)
@@ -10,7 +10,10 @@ Phase 3: Vision-based Control v16
     → 손가락 벌어진 폭으로 파지 성공 판정
 
 시뮬레이터 정답 좌표는 오차 로그(_log_errors)에만 쓰고 제어에는 쓰지 않는다.
-(attach용 FixedJoint를 만들 때 cube_utils가 읽는 것은 시뮬레이션 장치의 일부)
+
+[v17]
+  - 가상 관절(FixedJoint) 없이 손가락 힘과 마찰만으로 든다
+  - 드는 중 손가락 폭으로 놓쳤는지 감시하고, 놓치면 다시 찾아 집는다
 
 [v16]
   - 정답 좌표 대체(gt_fallback) 제거: 못 찾으면 재촬영, 그래도 없으면 실패
@@ -18,7 +21,6 @@ Phase 3: Vision-based Control v16
 [v15]
   - 카메라 내/외부 파라미터를 USD 카메라 프림에서 직접 읽는다 (축 부호 하드코딩 제거)
   - 경험식 관절각 대신 IK 사용
-  - attach는 cube_utils.attach_cube_to_ee() 하나로 통일
 """
 
 import cv2
@@ -33,13 +35,11 @@ from omni.isaac.core.utils.types import ArticulationAction
 from omni.isaac.core.utils.stage import get_current_stage
 
 from cube_utils import (
-    attach_cube_to_ee,
-    detach_cube,
     get_cube_pose,
     get_grasp_center,
 )
 from franka_ik import (
-    FrankaIK, with_fingers, HOME_ARM, FINGER_OPEN, FINGER_CLOSED,
+    FrankaIK, with_fingers, HOME_ARM, FINGER_OPEN,
 )
 
 # ── 상태 ──────────────────────────────────────────────────────────────
@@ -50,6 +50,7 @@ STATE_APPROACH       = "approach"
 STATE_CLOSE_GRIPPER  = "close_gripper"
 STATE_GRASP_FAILED   = "grasp_failed"
 STATE_LIFT           = "lift"
+STATE_DROPPED        = "dropped"
 STATE_PLACE_HOVER    = "place_hover"
 STATE_PLACE_DOWN     = "place_down"
 STATE_PLACE_SETTLE   = "place_settle"
@@ -80,7 +81,7 @@ DETECT_SHOTS   = 3               # 못 찾았을 때 최대 촬영 횟수
 TOP_Z_TOL      = 0.012
 
 # ── 동작 ──────────────────────────────────────────────────────────────
-FINGER_SQUEEZE       = 0.0             # 파지 확인용: 끝까지 닫아 본다
+FINGER_SQUEEZE       = 0.0             # 끝까지 닫으라고 명령 → 큐브에 막혀 쥐는 힘이 된다
 GRASP_WIDTH          = (0.040, 0.060)  # 큐브를 쥐었을 때 두 손가락 사이 폭
 # 큐브 옆에서 손가락이 차지하는 영역 (그리퍼 중심 기준, 여닫는 축 / 직교 축)
 FINGER_ZONE_ALONG    = (0.035, 0.070)
@@ -127,7 +128,8 @@ class VisionController:
         self.step_count         = 0
         self.start_time         = None
         self.current_cube_index = None
-        self.cube_attached      = False
+        self.cube_attached      = False   # 큐브를 쥐고 있는 중
+        self.dropped            = False   # 직전 place에서 놓쳤는지
         self.abort_requested    = False
         self._retry_count       = 0
         self._traj              = None
@@ -146,6 +148,7 @@ class VisionController:
             'detection_errors': [],
             'yaw_errors':       [],
             'missed_shots':     0,
+            'drops':            0,
         }
 
         self.yolo_model  = YOLO(YOLO_MODEL_PATH)
@@ -159,7 +162,7 @@ class VisionController:
         self._pc_frame_count = 0
         self._init_ros2_comms()
 
-        print("[VisionController v16]")
+        print("[VisionController v17]")
         print(f"  Camera: fx={self.fx:.1f}, fy={self.fy:.1f}, pos={self._cam_pos.round(3)}")
         print(f"  ROS2 = {'✅' if self.ros2_bridge.get('enabled') else '⚠️'}")
 
@@ -489,19 +492,25 @@ class VisionController:
 
     def _verify_placed(self):
         """놓은 자리의 높이를 depth로 재서 큐브가 실제로 그 층에 있는지 확인"""
+        return self._check_top(self._place_goal[:2], self._place_goal[2] + CUBE_HALF)
+
+    def stack_intact(self, xy, layers):
+        """xy에 쌓은 탑이 layers층 높이 그대로인지 확인"""
+        return self._check_top(xy, TABLE_TOP_Z + layers * CUBE_SCALE)
+
+    def _check_top(self, xy, top_z):
         _, depth = self._get_frames()
         if depth is None:
             return False
-        top = self._place_goal + np.array([0.0, 0.0, CUBE_HALF])
-        rel = self._cam_rot.T @ (top - self._cam_pos)
+        rel = self._cam_rot.T @ (np.array([xy[0], xy[1], top_z]) - self._cam_pos)
         u   = int(self.cx + self.fx * rel[0] / -rel[2])
         v   = int(self.cy - self.fy * rel[1] / -rel[2])
         if not (5 <= u < CAM_RES_W - 5 and 5 <= v < CAM_RES_H - 5):
-            print("[Vision] 놓은 위치가 카메라 밖이라 확인 불가")
+            print("[Vision] 확인할 위치가 카메라 밖")
             return False
         measured = self._cam_pos[2] - float(np.median(depth[v-5:v+6, u-5:u+6]))
-        ok = abs(measured - top[2]) < TOP_Z_TOL
-        print(f"[Vision] 놓은 높이 확인: 측정 {measured:.3f}m / 기대 {top[2]:.3f}m "
+        ok = abs(measured - top_z) < TOP_Z_TOL
+        print(f"[Vision] 높이 확인: 측정 {measured:.3f}m / 기대 {top_z:.3f}m "
               f"{'✅' if ok else '❌'}")
         return ok
 
@@ -540,6 +549,10 @@ class VisionController:
 
     def _finger_width(self):
         return float(np.sum(self.franka.get_joint_positions()[7:9]))
+
+    def _holding(self):
+        """손가락이 큐브 폭만큼 벌어진 채 막혀 있으면 쥐고 있는 것"""
+        return GRASP_WIDTH[0] < self._finger_width() < GRASP_WIDTH[1]
 
     def _command(self, q_arm, finger):
         self.controller.apply_action(ArticulationAction(with_fingers(q_arm, finger)))
@@ -589,7 +602,7 @@ class VisionController:
                 self._release_cube()
             # 현재 자세에서 정지. 큐브를 들고 있지 않으면 손가락을 연다
             self._command(self._arm_joints(),
-                          FINGER_CLOSED if self.cube_attached else FINGER_OPEN)
+                          FINGER_SQUEEZE if self.cube_attached else FINGER_OPEN)
             self._enter(STATE_IDLE)
             self._publish_stack_status("stopped" if cmd == "stop" else "reset")
         elif cmd == "calibrate":
@@ -612,11 +625,15 @@ class VisionController:
         target, self._external_target = self._external_target, None
         return target
 
-    def _release_cube(self):
-        if self.cube_attached:
-            detach_cube(self.current_cube_index)
-        self.cube_attached      = False
-        self.current_cube_index = None
+    def _release_cube(self, keep_index=False):
+        self.cube_attached = False
+        if not keep_index:
+            self.current_cube_index = None
+
+    def _report_drop(self):
+        self.performance['drops'] += 1
+        print(f"[Vision] ⚠️ {self.state} 중 큐브를 놓침 "
+              f"(손가락 폭 {self._finger_width()*1000:.0f}mm)")
 
     # ------------------------------------------------------------------ #
     #  Grasp / Place
@@ -686,6 +703,12 @@ class VisionController:
         if not self.cube_attached or self.state != STATE_IDLE:
             print("[Vision] 놓을 큐브가 없거나 동작 중")
             return False
+        self.dropped = False
+        if not self._holding():
+            self._report_drop()
+            self.dropped = True
+            self._release_cube()
+            return False
         print("\n[Vision] Starting place...")
         target_z = TABLE_TOP_Z + CUBE_SCALE * (stack_index + 0.5) + PLACE_CLEARANCE
         cube_goal = np.array([target_pos[0], target_pos[1], target_z])
@@ -753,12 +776,8 @@ class VisionController:
             self._command(self._down_path[-1], FINGER_SQUEEZE)
             self.step_count += 1
             if self.step_count >= GRIPPER_FRAMES:
-                width = self._finger_width()
-                if not GRASP_WIDTH[0] < width < GRASP_WIDTH[1]:
-                    print(f"[Vision] 손가락 폭 {width*1000:.0f}mm → 큐브를 쥐지 못함")
-                    self._enter(STATE_GRASP_FAILED, self._down_path[::-1])
-                    return
-                if not attach_cube_to_ee(self.current_cube_index):
+                if not self._holding():
+                    print(f"[Vision] 손가락 폭 {self._finger_width()*1000:.0f}mm → 큐브를 쥐지 못함")
                     self._enter(STATE_GRASP_FAILED, self._down_path[::-1])
                     return
                 self.cube_attached = True
@@ -773,18 +792,37 @@ class VisionController:
                 self._on_grasp_failed()
 
         elif self.state == STATE_LIFT:
-            if self._follow(FINGER_CLOSED):
+            if not self._holding():
+                # 남은 상승 경로를 마저 올라간 뒤 다시 찾아 집는다
+                self._report_drop()
+                self._release_cube(keep_index=True)
+                self._enter(STATE_GRASP_FAILED, self._traj[self.step_count:]
+                            if self.step_count < len(self._traj) else self._traj[-1:])
+            elif self._follow(FINGER_SQUEEZE):
                 elapsed = time.time() - self.start_time
                 self.performance['grasp_times'].append(elapsed)
                 print(f"[Phase 3] ✓ Grasp Complete! ({elapsed:.2f}s)")
                 self._enter(STATE_IDLE)
 
+        elif self.state in (STATE_PLACE_HOVER, STATE_PLACE_DOWN) and not self._holding():
+            # 내려가던 중이면 온 길로 올라가고, 이동 중이면 그 자리에서 바로 복귀
+            self._report_drop()
+            self.dropped = True
+            back = (self._traj[:self.step_count + 1][::-1]
+                    if self.state == STATE_PLACE_DOWN else self._arm_joints()[None])
+            self._release_cube()
+            self._enter(STATE_DROPPED, back)
+
+        elif self.state == STATE_DROPPED:
+            if self._follow(FINGER_OPEN):
+                self._enter(STATE_GO_HOME, self.ik.plan_home(self._arm_joints()))
+
         elif self.state == STATE_PLACE_HOVER:
-            if self._follow(FINGER_CLOSED):
+            if self._follow(FINGER_SQUEEZE):
                 self._enter(STATE_PLACE_DOWN, self._down_path)
 
         elif self.state == STATE_PLACE_DOWN:
-            if self._follow(FINGER_CLOSED):
+            if self._follow(FINGER_SQUEEZE):
                 self._enter(STATE_PLACE_SETTLE)
 
         elif self.state == STATE_PLACE_SETTLE:
@@ -805,6 +843,10 @@ class VisionController:
 
         elif self.state == STATE_GO_HOME:
             if self._follow(FINGER_OPEN):
+                if self.dropped:
+                    self._publish_stack_status("dropped")
+                    self._enter(STATE_IDLE)
+                    return
                 elapsed = time.time() - self.start_time
                 self.performance['place_times'].append(elapsed)
                 print(f"[Phase 3] ✓ Place complete ({elapsed:.2f}s)")
@@ -820,7 +862,8 @@ class VisionController:
         perf = self.performance
         s = {'total_grasps': len(perf['grasp_times']),
              'total_places': len(perf['place_times']),
-             'missed_shots': perf['missed_shots']}
+             'missed_shots': perf['missed_shots'],
+             'drops':        perf['drops']}
         if perf['grasp_times']:
             s['avg_grasp_time'] = np.mean(perf['grasp_times'])
             s['std_grasp_time'] = np.std(perf['grasp_times'])
@@ -840,6 +883,7 @@ class VisionController:
         print(f"Total Grasps : {s.get('total_grasps', 0)}")
         print(f"Total Places : {s.get('total_places', 0)}")
         print(f"재촬영       : {s.get('missed_shots', 0)}회")
+        print(f"놓침         : {s.get('drops', 0)}회")
         if 'avg_grasp_time' in s:
             print(f"Grasp Time   : {s['avg_grasp_time']:.2f}s ± {s['std_grasp_time']:.2f}s")
         if 'avg_place_time' in s:
