@@ -6,6 +6,7 @@ train.py - 큐브 들기 PPO 학습
 
 실행 (rl_robot 폴더에서):
   ~/IsaacLab/isaaclab.sh -p train.py --headless
+  tensorboard --logdir logs/rsl_rl/franka_lift     # 학습 곡선 보기
 """
 
 import argparse
@@ -14,6 +15,8 @@ from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--num_envs", type=int, default=1024)
+parser.add_argument("--max_iterations", type=int, default=1500)
+parser.add_argument("--run_name", default="lift")
 parser.add_argument("--seed", type=int, default=42)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
@@ -21,6 +24,7 @@ simulation_app = AppLauncher(args).app
 
 import importlib.metadata
 import os
+import time
 
 import gymnasium as gym
 from rsl_rl.runners import OnPolicyRunner
@@ -30,7 +34,8 @@ from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 from isaaclab_tasks.utils import load_cfg_from_registry, parse_env_cfg
 
 TASK          = "MyManipulator-Lift-v0"
-INITIAL_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "initial.pt")
+HERE          = os.path.dirname(os.path.abspath(__file__))
+INITIAL_MODEL = os.path.join(HERE, "models", "initial.pt")
 
 
 def main():
@@ -41,7 +46,9 @@ def main():
     agent_cfg.seed = args.seed
 
     env = RslRlVecEnvWrapper(gym.make(TASK, cfg=env_cfg), clip_actions=agent_cfg.clip_actions)
-    runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
+    log_dir = os.path.join(HERE, "logs", "rsl_rl", agent_cfg.experiment_name,
+                           time.strftime("%Y-%m-%d_%H-%M-%S_") + args.run_name)
+    runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
 
     if os.path.exists(INITIAL_MODEL):
         runner.load(INITIAL_MODEL)
@@ -52,7 +59,10 @@ def main():
         runner.save(INITIAL_MODEL)
         print(f"[Train] 학습 전 모델 저장: {INITIAL_MODEL}", flush=True)
 
-    # TODO: 학습
+    start = time.time()
+    runner.learn(num_learning_iterations=args.max_iterations, init_at_random_ep_len=True)
+    print(f"[Train] {args.max_iterations}회 학습 완료, {(time.time() - start) / 60:.1f}분")
+    print(f"[Train] 결과: {log_dir}", flush=True)
     env.close()
 
 
