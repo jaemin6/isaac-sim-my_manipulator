@@ -3,6 +3,11 @@
 Isaac Sim 환경에서 Franka 로봇을 이용하여  
 **객체 인식 → 집기 → 목표 위치 이동**까지 수행하는 End-to-End 프로젝트입니다
 
+![demo](img/demo.gif)
+
+무작위로 놓인 큐브를 카메라만으로 찾아 마찰력으로 집어 쌓는 모습 (4배속).
+왼쪽 아래는 탑다운 카메라의 YOLO 감지 결과입니다.
+
 ---
 
 ## 📌 프로젝트 개요
@@ -43,6 +48,7 @@ my_manipulator/
 ├── test_rl.py               # RL 테스트
 │
 ├── eval_vision_grasp.py     # 무작위 배치 성공률 평가
+├── record_demo.py           # README용 데모 영상 녹화
 ├── camera_debug.py          # 카메라 디버깅
 ├── img/                     # 결과 이미지
 └── readme.md
