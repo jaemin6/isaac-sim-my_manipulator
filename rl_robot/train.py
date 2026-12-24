@@ -14,7 +14,7 @@ import argparse
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--num_envs", type=int, default=1024)
+parser.add_argument("--num_envs", type=int, default=4096)
 parser.add_argument("--max_iterations", type=int, default=1500)
 parser.add_argument("--run_name", default="lift")
 parser.add_argument("--seed", type=int, default=42)
