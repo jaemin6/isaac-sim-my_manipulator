@@ -48,6 +48,7 @@ def main():
         print(f"[Train] 학습 전 모델 불러옴: {INITIAL_MODEL}", flush=True)
     else:
         os.makedirs(os.path.dirname(INITIAL_MODEL), exist_ok=True)
+        runner.logger.init_logging_writer()   # learn() 전에 저장하려면 먼저 준비해야 한다
         runner.save(INITIAL_MODEL)
         print(f"[Train] 학습 전 모델 저장: {INITIAL_MODEL}", flush=True)
 
