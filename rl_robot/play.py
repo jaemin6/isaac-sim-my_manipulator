@@ -44,8 +44,11 @@ def main():
     env_cfg = parse_env_cfg(TASK, device=args.device, num_envs=args.num_envs)
     env_cfg.seed = args.seed
     env_cfg.viewer.origin_type = "env"
-    env_cfg.viewer.eye, env_cfg.viewer.lookat = (1.5, 1.1, 0.8), (0.35, 0.0, 0.25)
+    env_cfg.viewer.eye, env_cfg.viewer.lookat = (1.35, 1.0, 0.75), (0.35, 0.0, 0.25)
     env_cfg.viewer.resolution = SIZE
+    # 큐브를 가리지 않게 목표 표시는 작게, 손 위치 표시는 보이지 않게 한다
+    env_cfg.commands.object_pose.goal_pose_visualizer_cfg.markers["frame"].scale = (0.05,) * 3
+    env_cfg.commands.object_pose.current_pose_visualizer_cfg.markers["frame"].scale = (1e-4,) * 3
     agent_cfg = load_cfg_from_registry(TASK, "rsl_rl_cfg_entry_point")
     agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, importlib.metadata.version("rsl-rl-lib"))
 
