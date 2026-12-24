@@ -5,12 +5,52 @@ Isaac Lab 기본 예제(Isaac-Lift-Cube-Franka-v0)를 물려받아
 큐브와 마찰만 이 프로젝트(sim/world.py)에 맞춘다. 보상은 기본 예제 그대로 쓴다.
 """
 
+import isaaclab.sim as sim_utils
+from isaaclab.assets import RigidObjectCfg
+from isaaclab.managers import EventTermCfg, SceneEntityCfg
 from isaaclab.utils import configclass
+from isaaclab_tasks.manager_based.manipulation.lift import mdp
 from isaaclab_tasks.manager_based.manipulation.lift.config.franka.joint_pos_env_cfg import FrankaCubeLiftEnvCfg
+
+# sim/world.py와 같은 값
+CUBE_SIZE           = 0.05
+CUBE_MASS           = 0.1
+CUBE_FRICTION       = (0.6, 0.5)   # 정지, 운동
+FINGER_PAD_FRICTION = (1.0, 0.9)
 
 
 @configclass
 class MyLiftEnvCfg(FrankaCubeLiftEnvCfg):
     def __post_init__(self):
         super().__post_init__()
-        # TODO: 큐브 크기/무게/마찰, 손가락 마찰, 시작 높이
+
+        # 기본 예제는 큐브가 공중에서 떨어지며 시작해 들기 보상을 공짜로 받는다.
+        # 상판(z=0)에 놓인 높이에서 시작한다.
+        example = self.scene.object
+        self.scene.object = RigidObjectCfg(
+            prim_path=example.prim_path,
+            init_state=RigidObjectCfg.InitialStateCfg(pos=(0.5, 0.0, CUBE_SIZE / 2)),
+            spawn=sim_utils.CuboidCfg(
+                size=(CUBE_SIZE,) * 3,
+                rigid_props=example.spawn.rigid_props,
+                mass_props=sim_utils.MassPropertiesCfg(mass=CUBE_MASS),
+                collision_props=sim_utils.CollisionPropertiesCfg(),
+                physics_material=sim_utils.RigidBodyMaterialCfg(
+                    static_friction=CUBE_FRICTION[0], dynamic_friction=CUBE_FRICTION[1]),
+                visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(1.0, 0.0, 0.0)),
+            ),
+        )
+        # 기본 예제는 이름이 "Object"인 하위 바디를 찾는데 루트 바디를 그대로 쓰면 된다
+        self.events.reset_object_position.params["asset_cfg"] = SceneEntityCfg("object")
+
+        self.events.finger_friction = EventTermCfg(
+            func=mdp.randomize_rigid_body_material,
+            mode="startup",
+            params={
+                "asset_cfg": SceneEntityCfg("robot", body_names="panda_.*finger"),
+                "static_friction_range": (FINGER_PAD_FRICTION[0],) * 2,
+                "dynamic_friction_range": (FINGER_PAD_FRICTION[1],) * 2,
+                "restitution_range": (0.0, 0.0),
+                "num_buckets": 1,
+            },
+        )
