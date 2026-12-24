@@ -1,0 +1,95 @@
+"""
+play.py - 저장한 모델로 로봇을 움직여 성공률을 재고 영상을 남긴다
+
+한 에피소드(5초)를 돌려, 끝났을 때 큐브가 목표 5cm 안에 있으면 성공으로 센다.
+영상에는 첫 번째 로봇이 가운데에 나온다.
+
+실행 (rl_robot 폴더에서):
+  ~/IsaacLab/isaaclab.sh -p play.py --headless --model models/initial.pt --video /tmp/initial.mp4
+"""
+
+import argparse
+
+from isaaclab.app import AppLauncher
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--model", default="models/initial.pt")
+parser.add_argument("--num_envs", type=int, default=64)
+parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--video", default=None, help="저장할 mp4 경로")
+AppLauncher.add_app_launcher_args(parser)
+args = parser.parse_args()
+args.enable_cameras = args.video is not None
+simulation_app = AppLauncher(args).app
+
+import importlib.metadata
+
+import cv2
+import gymnasium as gym
+import torch
+from rsl_rl.runners import OnPolicyRunner
+
+import franka_lift  # noqa: F401
+from isaaclab.utils.math import combine_frame_transforms
+from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
+from isaaclab_tasks.utils import load_cfg_from_registry, parse_env_cfg
+
+TASK         = "MyManipulator-Lift-v0"
+SUCCESS_DIST = 0.05
+LIFT_HEIGHT  = 0.04    # 보상 함수의 "들었다" 기준과 같음
+SIZE         = (960, 640)
+
+
+def main():
+    env_cfg = parse_env_cfg(TASK, device=args.device, num_envs=args.num_envs)
+    env_cfg.seed = args.seed
+    env_cfg.viewer.origin_type = "env"
+    env_cfg.viewer.eye, env_cfg.viewer.lookat = (1.5, 1.1, 0.8), (0.35, 0.0, 0.25)
+    env_cfg.viewer.resolution = SIZE
+    agent_cfg = load_cfg_from_registry(TASK, "rsl_rl_cfg_entry_point")
+    agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, importlib.metadata.version("rsl-rl-lib"))
+
+    raw = gym.make(TASK, cfg=env_cfg, render_mode="rgb_array" if args.video else None)
+    env = RslRlVecEnvWrapper(raw, clip_actions=agent_cfg.clip_actions)
+    runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
+    runner.load(args.model)
+    policy = runner.get_inference_policy(device=env.unwrapped.device)
+
+    scene = env.unwrapped.scene
+    cube, robot, hand = scene["object"], scene["robot"], scene["ee_frame"]
+    writer = None
+    if args.video:
+        fps = round(1 / env.unwrapped.step_dt)
+        writer = cv2.VideoWriter(args.video, cv2.VideoWriter_fourcc(*"mp4v"), fps, SIZE)
+        for _ in range(20):      # 렌더러가 준비되기 전에는 검은 화면이 나온다
+            raw.render()
+
+    obs = env.get_observations()
+    reach = torch.full((args.num_envs,), torch.inf, device=env.unwrapped.device)
+    lifted = torch.zeros_like(reach, dtype=torch.bool)
+    # 마지막 스텝에서 환경이 초기화되므로 그 직전까지만 돌린다
+    with torch.inference_mode():
+        for _ in range(env.max_episode_length - 1):
+            obs, _, _, _ = env.step(policy(obs))
+            pos = cube.data.root_pos_w
+            reach = torch.minimum(reach, (pos - hand.data.target_pos_w[:, 0]).norm(dim=1))
+            lifted |= pos[:, 2] > LIFT_HEIGHT
+            if writer:
+                writer.write(raw.render()[:, :, ::-1].copy())
+
+    goal_b = env.unwrapped.command_manager.get_command("object_pose")[:, :3]
+    goal, _ = combine_frame_transforms(robot.data.root_pos_w, robot.data.root_quat_w, goal_b)
+    dist = (goal - cube.data.root_pos_w).norm(dim=1)
+    print(f"[Play] {args.model} | 로봇 {args.num_envs}대, 1 에피소드")
+    print(f"[Play] 손이 큐브에 가장 가까웠던 거리: 평균 {reach.mean() * 100:.1f} cm")
+    print(f"[Play] 큐브를 한 번이라도 든 로봇: {int(lifted.sum())}/{args.num_envs}")
+    print(f"[Play] 끝났을 때 목표까지 거리: 평균 {dist.mean() * 100:.1f} cm")
+    print(f"[Play] 성공: {int((dist < SUCCESS_DIST).sum())}/{args.num_envs}", flush=True)
+    if writer:
+        writer.release()
+    env.close()
+
+
+if __name__ == "__main__":
+    main()
+    simulation_app.close()
