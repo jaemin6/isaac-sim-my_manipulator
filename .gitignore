@@ -40,3 +40,6 @@ env/
 yolo/dataset/
 yolo/runs/
 yolo/_tmp_writer/
+
+# Isaac Lab(hydra) 실행 기록
+rl_robot/outputs/
