@@ -19,7 +19,8 @@ Isaac Lab + rsl_rl(PPO)로 Franka가 큐브를 집어 목표 위치까지 드는
 - [x] 5단계: 학습 전 / 400회 / 1,500회 비교 영상 (로봇 1대), 학습 곡선
 
 **3일차: 여러 대로 확장**
-- [ ] 6단계: 로봇 10대를 한 화면에 놓고 학습 전 / 학습 후 비교 영상
+- [x] 6-1단계: 로봇 10대를 한 화면에 배치
+- [ ] 6-2단계: 10대 학습 전 / 학습 후 비교 영상
 - [ ] 7단계: 규칙 기반(Phase 3)과 비교, README 정리
 
 ## 성공 기준
@@ -36,6 +37,7 @@ Isaac Lab + rsl_rl(PPO)로 Franka가 큐브를 집어 목표 위치까지 드는
 | 3-1. 짧은 시험 (20회) | 1,024대: 초당 약 7만 스텝, GPU 2.1GB / 4,096대: 초당 약 16만 스텝, GPU 3.1GB | GPU 단독 사용. 4,096대로 결정, 1,500회 예상 시간 약 15분 |
 | 3-2. 첫 본 학습 (1,500회) | 성공 1022/1024 (99.8%), 목표까지 거리 평균 1.1cm. 16.2분 | `models/first_1500.pt`, 학습에 쓰지 않은 배치(seed 1)로 평가 |
 | 5. 비교 영상 | `../img/rl_compare.gif`, `../img/rl_training.png` | 400회 모델이 큐브를 쥐지 못하고 테이블 밖으로 튕겨 내는 것을 영상으로 확인 |
+| 6-1. 로봇 10대 배치 | 같은 시작 배치(seed 3)에서 학습 전 0/10, 1,500회 10/10 성공 | `play.py --wide`. 5대씩 2줄. 첫 카메라 위치에서는 앞줄 양 끝 로봇이 잘려 뒤로 옮김 |
 
 ### 1단계에서 알게 된 점
 - 학습 전인데도 `lifting_object` 보상이 매번 0.12로 나온다. 큐브가 상판 위 5.5cm에서 떨어지며 시작해,
@@ -68,6 +70,7 @@ cd ~/isaac-sim/standalone_examples/my_manipulator/rl_robot
 # 모델의 성공률 측정 (--video를 빼면 영상 없이 측정만)
 ~/IsaacLab/isaaclab.sh -p play.py --headless --num_envs 1024 --seed 1 --model models/first_1500.pt
 ~/IsaacLab/isaaclab.sh -p play.py --headless --num_envs 1 --seed 3 --model models/first_1500.pt --video /tmp/after.mp4
+~/IsaacLab/isaaclab.sh -p play.py --headless --num_envs 10 --seed 3 --wide --model models/first_1500.pt --video /tmp/after10.mp4
 ```
 
 비교 영상은 `compare_video.py`, 학습 곡선 그림은 `plot_training.py`로 만듭니다.
