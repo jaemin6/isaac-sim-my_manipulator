@@ -53,7 +53,7 @@ def main():
     if args.wide:
         env_cfg.scene.env_spacing = WIDE_SPACING
         env_cfg.viewer.origin_type = "world"
-        env_cfg.viewer.eye, env_cfg.viewer.lookat = (6.0, 0.0, 3.4), (0.3, 0.0, 0.0)
+        env_cfg.viewer.eye, env_cfg.viewer.lookat = (7.3, 0.0, 4.8), (0.5, 0.0, 0.1)
         # 그대로 두면 10대가 3-3-3-1로 놓인다. 한 줄에 놓을 수를 정하는 설정이 없어 여기서 바꾼다
         interactive_scene.GridCloner = functools.partial(
             interactive_scene.GridCloner, num_per_row=WIDE_PER_ROW)
