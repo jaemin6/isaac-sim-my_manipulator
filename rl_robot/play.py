@@ -2,7 +2,7 @@
 play.py - 저장한 모델로 로봇을 움직여 성공률을 재고 영상을 남긴다
 
 한 에피소드(5초)를 돌려, 끝났을 때 큐브가 목표 5cm 안에 있으면 성공으로 센다.
-영상에는 첫 번째 로봇이 가운데에 나온다.
+영상에는 첫 번째 로봇이 가운데에 나온다. --wide를 주면 로봇을 5대씩 줄지어 모두 찍는다.
 
 실행 (rl_robot 폴더에서):
   ~/IsaacLab/isaaclab.sh -p play.py --headless --model models/initial.pt --video /tmp/initial.mp4
@@ -17,11 +17,13 @@ parser.add_argument("--model", default="models/initial.pt")
 parser.add_argument("--num_envs", type=int, default=64)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--video", default=None, help="저장할 mp4 경로")
+parser.add_argument("--wide", action="store_true", help="여러 대를 한 화면에 찍는다 (10대 기준)")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.enable_cameras = args.video is not None
 simulation_app = AppLauncher(args).app
 
+import functools
 import importlib.metadata
 
 import cv2
@@ -30,6 +32,7 @@ import torch
 from rsl_rl.runners import OnPolicyRunner
 
 import franka_lift  # noqa: F401
+import isaaclab.scene.interactive_scene as interactive_scene
 from isaaclab.utils.math import combine_frame_transforms
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 from isaaclab_tasks.utils import load_cfg_from_registry, parse_env_cfg
@@ -37,7 +40,9 @@ from isaaclab_tasks.utils import load_cfg_from_registry, parse_env_cfg
 TASK         = "MyManipulator-Lift-v0"
 SUCCESS_DIST = 0.05
 LIFT_HEIGHT  = 0.04    # 보상 함수의 "들었다" 기준과 같음
-SIZE         = (960, 640)
+SIZE         = (1280, 640) if args.wide else (960, 640)
+WIDE_PER_ROW = 5
+WIDE_SPACING = 1.6     # 로봇 사이 간격 (m)
 
 
 def main():
@@ -45,6 +50,13 @@ def main():
     env_cfg.seed = args.seed
     env_cfg.viewer.origin_type = "env"
     env_cfg.viewer.eye, env_cfg.viewer.lookat = (1.35, 1.0, 0.75), (0.35, 0.0, 0.25)
+    if args.wide:
+        env_cfg.scene.env_spacing = WIDE_SPACING
+        env_cfg.viewer.origin_type = "world"
+        env_cfg.viewer.eye, env_cfg.viewer.lookat = (6.0, 0.0, 3.4), (0.3, 0.0, 0.0)
+        # 그대로 두면 10대가 3-3-3-1로 놓인다. 한 줄에 놓을 수를 정하는 설정이 없어 여기서 바꾼다
+        interactive_scene.GridCloner = functools.partial(
+            interactive_scene.GridCloner, num_per_row=WIDE_PER_ROW)
     env_cfg.viewer.resolution = SIZE
     # 큐브를 가리지 않게 목표 표시는 작게, 손 위치 표시는 보이지 않게 한다
     env_cfg.commands.object_pose.goal_pose_visualizer_cfg.markers["frame"].scale = (0.05,) * 3
