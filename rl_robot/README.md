@@ -15,8 +15,8 @@ Isaac Lab + rsl_rl(PPO)로 Franka가 큐브를 집어 목표 위치까지 드는
 - [x] 3-2단계: 첫 본 학습 (1,500회)
 
 **2일차: 개선과 비교**
-- [ ] 4단계: 성공률 평가 스크립트, 실패 원인 분석과 재학습
-- [ ] 5단계: 학습 전 / 학습 후 비교 영상 (로봇 1대)
+- [x] 4단계: 성공률 평가 스크립트 (첫 학습이 성공해 재학습은 하지 않음)
+- [x] 5단계: 학습 전 / 400회 / 1,500회 비교 영상 (로봇 1대), 학습 곡선
 
 **3일차: 여러 대로 확장**
 - [ ] 6단계: 로봇 10대를 한 화면에 놓고 학습 전 / 학습 후 비교 영상
@@ -35,8 +35,12 @@ Isaac Lab + rsl_rl(PPO)로 Franka가 큐브를 집어 목표 위치까지 드는
 | 2-3. 학습 전 모델 | 로봇 64대 중 성공 0대, 큐브를 든 로봇 0대. 손과 큐브의 최소 거리 평균 23.3cm | `models/initial.pt`. 거의 제자리에 서 있음 |
 | 3-1. 짧은 시험 (20회) | 1,024대: 초당 약 7만 스텝, GPU 2.1GB / 4,096대: 초당 약 16만 스텝, GPU 3.1GB | GPU 단독 사용. 4,096대로 결정, 1,500회 예상 시간 약 15분 |
 | 3-2. 첫 본 학습 (1,500회) | 성공 1022/1024 (99.8%), 목표까지 거리 평균 1.1cm. 16.2분 | `models/first_1500.pt`, 학습에 쓰지 않은 배치(seed 1)로 평가 |
+| 5. 비교 영상 | `../img/rl_compare.gif`, `../img/rl_training.png` | 400회 모델이 큐브를 쥐지 못하고 테이블 밖으로 튕겨 내는 것을 영상으로 확인 |
 
-### 1단계에서
+### 1단계에서 알게 된 점
+- 학습 전인데도 `lifting_object` 보상이 매번 0.12로 나온다. 큐브가 상판 위 5.5cm에서 떨어지며 시작해,
+  처음 잠깐 "4cm보다 높으면 들었다"는 조건에 걸리는 것으로 보인다. 2단계 환경에서는 큐브를 상판에 놓고 시작한다.
+
 ### 3-2단계: 학습 과정
 
 | 모델 | 큐브를 든 로봇 | 성공 | 목표까지 거리 (평균) |
@@ -49,19 +53,21 @@ Isaac Lab + rsl_rl(PPO)로 Franka가 큐브를 집어 목표 위치까지 드는
 - **420회 부근:** 움직임 벌점이 1,000배로 커지면서 평균 보상이 10.8에서 -5.7로 떨어졌다가 480회쯤 회복했다.
 - **600회~:** 쥐고 버티기 시작하면서 보상이 빠르게 올랐고, 750회쯤부터 목표 위치로 옮긴다.
 - **1,350회~:** 평균 보상이 136~138에서 더 오르지 않는다.
- 알게 된 점
-- 학습 전인데도 `lifting_object` 보상이 매번 0.12로 나온다. 큐브가 상판 위 5.5cm에서 떨어지며 시작해,
-  처음 잠깐 "4cm보다 높으면 들었다"는 조건에 걸리는 것으로 보인다. 2단계 환경에서는 큐브를 상판에 놓고 시작한다.
 
 ### 실행
 
 ```bash
 cd ~/isaac-sim/standalone_examples/my_manipulator/rl_robot
-~/IsaacLab/isaaclab.sh -p ~/IsaacLab/scripts/reinforcement_learning/rsl_rl/train.py \
-    --task Isaac-Lift-Cube-Franka-v0 --headless --num_envs 1024 --max_iterations 20
+
+# 학습 (4,096대, 1,500회, 약 16분). 결과는 logs/rsl_rl/franka_lift/에 저장
+~/IsaacLab/isaaclab.sh -p train.py --headless
+
+# 학습 곡선 보기: 실행한 뒤 http://localhost:6006
+~/IsaacLab/isaaclab.sh -p -m tensorboard.main --logdir logs/rsl_rl/franka_lift
+
+# 모델의 성공률 측정 (--video를 빼면 영상 없이 측정만)
+~/IsaacLab/isaaclab.sh -p play.py --headless --num_envs 1024 --seed 1 --model models/first_1500.pt
+~/IsaacLab/isaaclab.sh -p play.py --headless --num_envs 1 --seed 3 --model models/first_1500.pt --video /tmp/after.mp4
 ```
 
-```bash
-# 저장한 모델의 성공률 측정과 영상 저장
-~/IsaacLab/isaaclab.sh -p play.py --headless --model models/initial.pt --video /tmp/initial.mp4
-```
+비교 영상은 `compare_video.py`, 학습 곡선 그림은 `plot_training.py`로 만듭니다.
