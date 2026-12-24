@@ -41,11 +41,8 @@ my_manipulator/
 │   ├── cube_utils.py        # 큐브 위치 / 무작위 재배치 / attach (Phase 1, 2)
 │   └── franka_ik.py         # Lula IK 경로 계획
 │
-├── data_collection/         # 데이터 수집 관련
 ├── config/                  # 설정 파일
-├── rl/                      # 강화학습 관련 코드
-├── train_rl.py              # RL 학습
-├── test_rl.py               # RL 테스트
+├── rl_robot/                # 로봇 강화학습 (Isaac Lab, 진행 중)
 │
 ├── eval_vision_grasp.py     # 무작위 배치 성공률 평가
 ├── record_demo.py           # README용 데모 영상 녹화
