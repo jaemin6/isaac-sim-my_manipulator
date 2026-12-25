@@ -16,6 +16,7 @@ Isaac Sim 환경에서 Franka 로봇을 이용하여
 - Replicator를 활용한 데이터셋 자동 생성
 - YOLO 기반 객체 인식
 - Franka Manipulator를 이용한 Pick & Place
+- 강화학습(PPO)으로 큐브 들기 학습
 - ROS2 Bridge를 통한 데이터 퍼블리싱
 
 ---
@@ -315,8 +316,9 @@ rviz2 -d config/isaac_sim.rviz --ros-args -p use_sim_time:=true
 
 # 🏁 결과
 
-- 색상별 큐브 인식 성공
-- Franka 자동 Pick & Place 수행
+- 카메라만으로 색상별 큐브의 위치와 회전각 인식
+- 마찰력만으로 집어 4층 쌓기: 무작위 배치 20회 80/80
+- 강화학습으로 큐브 들기: 1,024대 중 1,022대 성공
 - ROS2 기반 확장 가능 구조 완성
 
 ---
@@ -325,7 +327,9 @@ rviz2 -d config/isaac_sim.rviz --ros-args -p use_sim_time:=true
 
 - YOLO → 실시간 추적 적용
 - MoveIt2 연동 (장애물 회피 경로 계획)
-- 카메라 노이즈에 대한 견고성 개선
+- 강화학습 모델을 `main.py` 4번에 연결 (손가락 힘과 테이블 높이를 맞춰 재학습 필요)
+- 강화학습에서 정답 좌표 대신 카메라로 찾은 위치 사용
+- 실제 카메라로 노이즈 값 측정
 - Mobile Robot 결합 (Navigation)
 - 실제 카메라 연동
 
