@@ -24,7 +24,9 @@ Isaac Lab + rsl_rl(PPO)로 Franka가 큐브를 집어 목표 위치까지 드는
 - [x] 7-1단계: 규칙 기반(Phase 3)과 비교
 - [x] 7-2단계: README 정리
 
-## 다음 계획: `main.py` 4번에 연결
+## 추가 도전: `main.py` 4번에 연결 (8-4에서 멈춤)
+
+8-4 2차 재학습까지 하고 프로젝트를 마무리했다. 이어서 한다면 3차부터 시작한다.
 
 학습 환경을 `sim/world.py`에 하나씩 맞춰 가며, 그때마다 성공률을 잰다. 새 환경은 `MyManipulator-MainLift-v0`.
 
@@ -148,6 +150,10 @@ cd ~/isaac-sim/standalone_examples/my_manipulator/rl_robot
 ~/IsaacLab/isaaclab.sh -p play.py --headless --num_envs 1024 --seed 1 --model models/first_1500.pt
 ~/IsaacLab/isaaclab.sh -p play.py --headless --num_envs 1 --seed 3 --model models/first_1500.pt --video /tmp/after.mp4
 ~/IsaacLab/isaaclab.sh -p play.py --headless --num_envs 10 --seed 3 --wide --model models/first_1500.pt --video /tmp/after10.mp4
+
+# main.py에 맞춘 환경에서 학습하고 평가 (8단계)
+~/IsaacLab/isaaclab.sh -p train.py --headless --task MyManipulator-MainLift-v0 --initial_model models/main_initial.pt --run_name main_try3
+~/IsaacLab/isaaclab.sh -p play.py --headless --num_envs 1024 --seed 1 --task MyManipulator-MainLift-v0 --model models/main_try2.pt
 ```
 
 비교 영상은 `compare_video.py`(10대 영상은 `--stack`), README용 GIF는 `make_gif.py`, 학습 곡선 그림은 `plot_training.py`로 만듭니다.
