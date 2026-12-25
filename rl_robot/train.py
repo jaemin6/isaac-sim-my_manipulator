@@ -1,7 +1,7 @@
 """
 train.py - 큐브 들기 PPO 학습
 
-학습 전 모델을 models/initial.pt에 저장한다. 학습도 이 모델에서 출발해야
+학습 전 모델을 models/initial.pt에 저장한다 (다른 환경은 --initial_model로 따로 지정). 학습도 이 모델에서 출발해야
 "학습 전 / 학습 후" 비교가 같은 모델의 비교가 된다.
 
 실행 (rl_robot 폴더에서):
@@ -14,6 +14,8 @@ import argparse
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser()
+parser.add_argument("--task", default="MyManipulator-Lift-v0")
+parser.add_argument("--initial_model", default="models/initial.pt")
 parser.add_argument("--num_envs", type=int, default=4096)
 parser.add_argument("--max_iterations", type=int, default=1500)
 parser.add_argument("--run_name", default="lift")
@@ -33,9 +35,9 @@ import franka_lift  # noqa: F401
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 from isaaclab_tasks.utils import load_cfg_from_registry, parse_env_cfg
 
-TASK          = "MyManipulator-Lift-v0"
+TASK          = args.task
 HERE          = os.path.dirname(os.path.abspath(__file__))
-INITIAL_MODEL = os.path.join(HERE, "models", "initial.pt")
+INITIAL_MODEL = os.path.join(HERE, args.initial_model)
 
 
 def main():
