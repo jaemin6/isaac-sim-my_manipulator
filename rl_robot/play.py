@@ -41,6 +41,7 @@ from isaaclab_tasks.utils import load_cfg_from_registry, parse_env_cfg
 TASK         = args.task
 SUCCESS_DIST = 0.05
 LIFT_HEIGHT  = 0.04    # 보상 함수의 "들었다" 기준과 같음
+HOLD_DIST    = 0.03    # 큐브가 손끝 중심에서 이 안에 있으면 쥔 것으로 센다
 SIZE         = (1280, 640) if args.wide else (960, 640)
 WIDE_PER_ROW = 5
 WIDE_SPACING = 1.6     # 로봇 사이 간격 (m)
@@ -83,6 +84,8 @@ def main():
     obs = env.get_observations()
     reach = torch.full((args.num_envs,), torch.inf, device=env.unwrapped.device)
     lifted = torch.zeros_like(reach, dtype=torch.bool)
+    held = torch.zeros_like(reach)        # 처음 든 뒤로 큐브를 쥐고 있던 스텝 수
+    since = torch.zeros_like(reach)       # 처음 든 뒤로 지난 스텝 수
     arrive = torch.zeros_like(reach)      # 마지막으로 목표 5cm 밖에 있던 시각 = 도착해서 머물기 시작한 시각
 
     def goal_distance():
@@ -95,8 +98,11 @@ def main():
         for step in range(1, env.max_episode_length):
             obs, _, _, _ = env.step(policy(obs))
             pos = cube.data.root_pos_w
-            reach = torch.minimum(reach, (pos - hand.data.target_pos_w[:, 0]).norm(dim=1))
+            gap = (pos - hand.data.target_pos_w[:, 0]).norm(dim=1)
+            reach = torch.minimum(reach, gap)
             lifted |= pos[:, 2] > LIFT_HEIGHT
+            since += lifted
+            held += lifted & (gap < HOLD_DIST)
             dist = goal_distance()
             arrive[dist >= SUCCESS_DIST] = step * env.unwrapped.step_dt
             if writer:
@@ -106,6 +112,8 @@ def main():
     print(f"[Play] {TASK} | {args.model} | 로봇 {args.num_envs}대, 1 에피소드")
     print(f"[Play] 손이 큐브에 가장 가까웠던 거리: 평균 {reach.mean() * 100:.1f} cm")
     print(f"[Play] 큐브를 한 번이라도 든 로봇: {int(lifted.sum())}/{args.num_envs}")
+    if lifted.any():
+        print(f"[Play] 처음 든 뒤로 큐브를 쥐고 있던 시간: 평균 {(held / since)[lifted].mean() * 100:.0f}%")
     print(f"[Play] 끝났을 때 목표까지 거리: 평균 {dist.mean() * 100:.1f} cm")
     if success.any():
         t = arrive[success]
