@@ -82,24 +82,34 @@ def main():
     obs = env.get_observations()
     reach = torch.full((args.num_envs,), torch.inf, device=env.unwrapped.device)
     lifted = torch.zeros_like(reach, dtype=torch.bool)
+    arrive = torch.zeros_like(reach)      # 마지막으로 목표 5cm 밖에 있던 시각 = 도착해서 머물기 시작한 시각
+
+    def goal_distance():
+        goal_b = env.unwrapped.command_manager.get_command("object_pose")[:, :3]
+        goal, _ = combine_frame_transforms(robot.data.root_pos_w, robot.data.root_quat_w, goal_b)
+        return (goal - cube.data.root_pos_w).norm(dim=1)
+
     # 마지막 스텝에서 환경이 초기화되므로 그 직전까지만 돌린다
     with torch.inference_mode():
-        for _ in range(env.max_episode_length - 1):
+        for step in range(1, env.max_episode_length):
             obs, _, _, _ = env.step(policy(obs))
             pos = cube.data.root_pos_w
             reach = torch.minimum(reach, (pos - hand.data.target_pos_w[:, 0]).norm(dim=1))
             lifted |= pos[:, 2] > LIFT_HEIGHT
+            dist = goal_distance()
+            arrive[dist >= SUCCESS_DIST] = step * env.unwrapped.step_dt
             if writer:
                 writer.write(raw.render()[:, :, ::-1].copy())
 
-    goal_b = env.unwrapped.command_manager.get_command("object_pose")[:, :3]
-    goal, _ = combine_frame_transforms(robot.data.root_pos_w, robot.data.root_quat_w, goal_b)
-    dist = (goal - cube.data.root_pos_w).norm(dim=1)
+    success = dist < SUCCESS_DIST
     print(f"[Play] {args.model} | 로봇 {args.num_envs}대, 1 에피소드")
     print(f"[Play] 손이 큐브에 가장 가까웠던 거리: 평균 {reach.mean() * 100:.1f} cm")
     print(f"[Play] 큐브를 한 번이라도 든 로봇: {int(lifted.sum())}/{args.num_envs}")
     print(f"[Play] 끝났을 때 목표까지 거리: 평균 {dist.mean() * 100:.1f} cm")
-    print(f"[Play] 성공: {int((dist < SUCCESS_DIST).sum())}/{args.num_envs}", flush=True)
+    if success.any():
+        t = arrive[success]
+        print(f"[Play] 성공한 로봇이 목표에 도착한 시간: 평균 {t.mean():.2f} / 최대 {t.max():.2f}초")
+    print(f"[Play] 성공: {int(success.sum())}/{args.num_envs}", flush=True)
     if writer:
         writer.release()
     env.close()
