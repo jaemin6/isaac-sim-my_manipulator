@@ -46,6 +46,10 @@ def main():
     fingers = [i for i, name in enumerate(robot.joint_names) if "finger" in name]
     print(f"[Check] 손가락 힘 한계 {robot.root_physx_view.get_dof_max_forces()[0, fingers].tolist()} N")
 
+    hand = env.scene["ee_frame"].data.target_pos_w[:, 0] - robot.data.root_pos_w
+    print(f"[Check] 로봇 바닥 기준: 손끝 {[round(v, 3) for v in hand[0].tolist()]}, "
+          f"큐브 높이 {(cube.data.root_pos_w - robot.data.root_pos_w)[:, 2].mean():.3f} m")
+
     lift = env.reward_manager.active_terms.index("lifting_object")
     action = torch.zeros(env.action_space.shape, device=env.device)
     free, z = 0.0, [cube.data.root_pos_w[:, 2].clone()]
