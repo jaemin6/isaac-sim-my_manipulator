@@ -6,7 +6,7 @@ Isaac Lab 기본 예제(Isaac-Lift-Cube-Franka-v0)를 물려받아
 """
 
 import isaaclab.sim as sim_utils
-from isaaclab.assets import RigidObjectCfg
+from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
 from isaaclab.managers import EventTermCfg, SceneEntityCfg
 from isaaclab.utils import configclass
 from isaaclab_tasks.manager_based.manipulation.lift import mdp
@@ -20,6 +20,15 @@ FINGER_PAD_FRICTION = (1.0, 0.9)
 # main.py의 Franka는 두 손가락이 모터 하나(7.2N)로 맞물려 있어 손가락당 3.6N으로 쥔다 (접촉력 측정값).
 # 여기 로봇은 손가락마다 모터가 따로 있으므로 손가락당 힘을 맞춘다.
 FINGER_FORCE        = 3.6
+TABLE_SIZE          = (0.6, 0.8, 0.5)
+TABLE_XY            = (0.5, 0.0)
+
+# 목표 높이 (로봇 바닥 기준, m). 테이블 위 10~30cm.
+# 예제의 범위를 그대로 0.5m 올리면(0.75~1.0) 대부분 팔이 닿지 않는다. 0.85까지는 손을 60도 안쪽으로 기울이면 닿는다.
+GOAL_Z              = (0.60, 0.80)
+# 손끝이 (0.40, 0, 0.70)에서 수직 아래를 보는 자세 (FrankaIK로 계산).
+# 예제의 시작 자세는 손끝 높이가 0.39라서 테이블 속에 들어간다.
+READY_ARM           = (0.0, -0.235, 0.0, -1.336, 0.0, 1.102, 0.785)
 
 
 @configclass
@@ -66,3 +75,21 @@ class MainLiftEnvCfg(MyLiftEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         self.scene.robot.actuators["panda_hand"].effort_limit_sim = FINGER_FORCE
+
+        # 로봇은 바닥에, 큐브는 0.5m 테이블 위에 있다.
+        # 보상과 종료 조건이 상판을 z=0으로 보고 있으므로 상판은 그대로 두고 로봇과 바닥을 내린다.
+        height = TABLE_SIZE[2]
+        self.scene.robot.init_state.pos = (0.0, 0.0, -height)
+        self.scene.robot.init_state.joint_pos = {
+            **{f"panda_joint{i + 1}": q for i, q in enumerate(READY_ARM)}, "panda_finger_joint.*": 0.04}
+        self.scene.plane.init_state.pos = (0.0, 0.0, -height)
+        self.scene.table = AssetBaseCfg(
+            prim_path="{ENV_REGEX_NS}/Table",
+            init_state=AssetBaseCfg.InitialStateCfg(pos=(*TABLE_XY, -height / 2)),
+            spawn=sim_utils.CuboidCfg(
+                size=TABLE_SIZE,
+                collision_props=sim_utils.CollisionPropertiesCfg(),
+                visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.6, 0.4, 0.2)),
+            ),
+        )
+        self.commands.object_pose.ranges.pos_z = GOAL_Z
