@@ -121,15 +121,17 @@ def main():
     ctrl.current_phase = 3
     ctrl.phase3_calibrated = True
     render_only_for_camera(world, ctrl)
+    clock = {'t': 0.0}      # 시뮬레이션 시간 (컴퓨터 속도와 무관)
+    world.add_physics_callback("eval_clock", lambda dt: clock.update(t=clock['t'] + dt))
     slips, noise = [], {'level': "off"}
     track_slip(vision, slips)
     add_camera_noise(vision, noise, np.random.default_rng(args.seed + 1000))
     for noise['level'] in args.noise:
         print(f"[Eval] === noise={noise['level']} ===", flush=True)
-        evaluate(world, ctrl, slips)
+        evaluate(world, ctrl, slips, clock)
 
 
-def evaluate(world, ctrl, slips):
+def evaluate(world, ctrl, slips, clock):
     vision = ctrl.phase3
     offsets = []
     rng = np.random.default_rng(args.seed)
@@ -137,7 +139,7 @@ def evaluate(world, ctrl, slips):
     slips.clear()
 
     total = len(COLOR_ORDER)
-    found, pos_err, yaw_err, stacked = 0, [], [], []
+    found, pos_err, yaw_err, stacked, times = 0, [], [], [], []
     for t in range(args.trials):
         vision._move_home()
         shuffle_cubes(rng, STACK_TARGET_XY)
@@ -148,11 +150,14 @@ def evaluate(world, ctrl, slips):
         pos_err += [c['detection_error'] for c in cubes]
         yaw_err += [c['yaw_error'] for c in cubes]
         if not args.detect_only:
+            start = clock['t']
             ctrl.execute_multi_cube()
+            elapsed = clock['t'] - start
             for _ in range(60):
                 world.step(render=True)
             stacked.append(count_stacked())
             if stacked[-1] == total:
+                times.append(elapsed)
                 offsets += [np.linalg.norm(get_cube_pose(i)[0][:2] - STACK_TARGET_XY)
                             for i in range(total)]
             if stacked[-1] < total:
@@ -170,6 +175,9 @@ def evaluate(world, ctrl, slips):
               f"놓침 {vision.performance['drops']}회")
     if offsets:
         print(f"[Eval] 쌓인 위치 오차 평균 {np.mean(offsets)*1000:.1f} / 최대 {np.max(offsets)*1000:.1f} mm (기준 10mm)")
+    if times:
+        print(f"[Eval] {total}개를 모두 쌓는 데 걸린 시간 평균 {np.mean(times):.1f} / 최대 {np.max(times):.1f}초 "
+              f"(큐브 1개당 평균 {np.mean(times) / total:.1f}초)")
     if stacked:
         print(f"[Eval] 스택 성공 {sum(stacked)}/{args.trials * total}", flush=True)
 
