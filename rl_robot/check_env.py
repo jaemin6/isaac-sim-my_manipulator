@@ -23,6 +23,7 @@ import torch
 
 import franka_lift  # noqa: F401
 import isaaclab_tasks  # noqa: F401
+from isaaclab.utils.math import euler_xyz_from_quat
 from isaaclab_tasks.utils import parse_env_cfg
 
 
@@ -49,6 +50,14 @@ def main():
     hand = env.scene["ee_frame"].data.target_pos_w[:, 0] - robot.data.root_pos_w
     print(f"[Check] 로봇 바닥 기준: 손끝 {[round(v, 3) for v in hand[0].tolist()]}, "
           f"큐브 높이 {(cube.data.root_pos_w - robot.data.root_pos_w)[:, 2].mean():.3f} m")
+
+    yaw = torch.rad2deg(euler_xyz_from_quat(cube.data.root_quat_w)[2])
+    print(f"[Check] 큐브 시작 각도(도) {((yaw + 180) % 360 - 180).round().int().tolist()}")
+    print(f"[Check] 관측 {env.observation_manager.active_terms['policy']} 합계 {env.observation_space['policy'].shape[-1]}개")
+    if "cube_yaw" in env.observation_manager.active_terms["policy"]:
+        obs = env.observation_manager.compute()["policy"][:, -2:]
+        rad = torch.deg2rad(yaw)
+        print(f"[Check] 각도 관측 오차 {(obs - torch.stack([torch.cos(4 * rad), torch.sin(4 * rad)], 1)).abs().max():.1e}")
 
     lift = env.reward_manager.active_terms.index("lifting_object")
     action = torch.zeros(env.action_space.shape, device=env.device)
