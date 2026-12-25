@@ -5,10 +5,14 @@ Isaac Lab 기본 예제(Isaac-Lift-Cube-Franka-v0)를 물려받아
 큐브와 마찰만 이 프로젝트(sim/world.py)에 맞춘다. 보상은 기본 예제 그대로 쓴다.
 """
 
+import math
+
 import isaaclab.sim as sim_utils
+import torch
 from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
-from isaaclab.managers import EventTermCfg, SceneEntityCfg
+from isaaclab.managers import EventTermCfg, ObservationTermCfg, SceneEntityCfg
 from isaaclab.utils import configclass
+from isaaclab.utils.math import euler_xyz_from_quat
 from isaaclab_tasks.manager_based.manipulation.lift import mdp
 from isaaclab_tasks.manager_based.manipulation.lift.config.franka.joint_pos_env_cfg import FrankaCubeLiftEnvCfg
 
@@ -29,6 +33,12 @@ GOAL_Z              = (0.60, 0.80)
 # 손끝이 (0.40, 0, 0.70)에서 수직 아래를 보는 자세 (FrankaIK로 계산).
 # 예제의 시작 자세는 손끝 높이가 0.39라서 테이블 속에 들어간다.
 READY_ARM           = (0.0, -0.235, 0.0, -1.336, 0.0, 1.102, 0.785)
+
+
+def cube_yaw(env):
+    """큐브의 회전각. 정사각형은 90도마다 같은 모양이므로 같은 값이 나오게 4배각으로 나타낸다."""
+    yaw = euler_xyz_from_quat(env.scene["object"].data.root_quat_w)[2]
+    return torch.stack([torch.cos(4 * yaw), torch.sin(4 * yaw)], dim=1)
 
 
 @configclass
@@ -96,3 +106,7 @@ class MainLiftEnvCfg(MyLiftEnvCfg):
 
         # 예제의 팔은 자기 무게로 19cm 처져 테이블에 닿는다. 실제 Franka처럼 중력을 보상한다.
         self.scene.robot.spawn.rigid_props.disable_gravity = True
+
+        # 큐브를 돌려 놓고, 돌아간 각도를 모델에 알려 준다 (관측 36개 → 38개)
+        self.events.reset_object_position.params["pose_range"]["yaw"] = (-math.pi, math.pi)
+        self.observations.policy.cube_yaw = ObservationTermCfg(func=cube_yaw)
