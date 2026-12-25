@@ -13,6 +13,7 @@ import argparse
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser()
+parser.add_argument("--task", default="MyManipulator-Lift-v0")
 parser.add_argument("--model", default="models/initial.pt")
 parser.add_argument("--num_envs", type=int, default=64)
 parser.add_argument("--seed", type=int, default=0)
@@ -37,7 +38,7 @@ from isaaclab.utils.math import combine_frame_transforms
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 from isaaclab_tasks.utils import load_cfg_from_registry, parse_env_cfg
 
-TASK         = "MyManipulator-Lift-v0"
+TASK         = args.task
 SUCCESS_DIST = 0.05
 LIFT_HEIGHT  = 0.04    # 보상 함수의 "들었다" 기준과 같음
 SIZE         = (1280, 640) if args.wide else (960, 640)
@@ -102,7 +103,7 @@ def main():
                 writer.write(raw.render()[:, :, ::-1].copy())
 
     success = dist < SUCCESS_DIST
-    print(f"[Play] {args.model} | 로봇 {args.num_envs}대, 1 에피소드")
+    print(f"[Play] {TASK} | {args.model} | 로봇 {args.num_envs}대, 1 에피소드")
     print(f"[Play] 손이 큐브에 가장 가까웠던 거리: 평균 {reach.mean() * 100:.1f} cm")
     print(f"[Play] 큐브를 한 번이라도 든 로봇: {int(lifted.sum())}/{args.num_envs}")
     print(f"[Play] 끝났을 때 목표까지 거리: 평균 {dist.mean() * 100:.1f} cm")

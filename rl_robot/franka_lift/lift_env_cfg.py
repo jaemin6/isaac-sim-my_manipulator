@@ -17,6 +17,9 @@ CUBE_SIZE           = 0.05
 CUBE_MASS           = 0.1
 CUBE_FRICTION       = (0.6, 0.5)   # 정지, 운동
 FINGER_PAD_FRICTION = (1.0, 0.9)
+# main.py의 Franka는 두 손가락이 모터 하나(7.2N)로 맞물려 있어 손가락당 3.6N으로 쥔다 (접촉력 측정값).
+# 여기 로봇은 손가락마다 모터가 따로 있으므로 손가락당 힘을 맞춘다.
+FINGER_FORCE        = 3.6
 
 
 @configclass
@@ -54,3 +57,12 @@ class MyLiftEnvCfg(FrankaCubeLiftEnvCfg):
                 "num_buckets": 1,
             },
         )
+
+
+@configclass
+class MainLiftEnvCfg(MyLiftEnvCfg):
+    """main.py 4번에 연결하기 위해 로봇과 배치까지 sim/world.py에 맞추는 환경"""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.robot.actuators["panda_hand"].effort_limit_sim = FINGER_FORCE
