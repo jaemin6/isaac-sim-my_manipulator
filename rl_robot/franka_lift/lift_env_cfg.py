@@ -93,3 +93,6 @@ class MainLiftEnvCfg(MyLiftEnvCfg):
             ),
         )
         self.commands.object_pose.ranges.pos_z = GOAL_Z
+
+        # 예제의 팔은 자기 무게로 19cm 처져 테이블에 닿는다. 실제 Franka처럼 중력을 보상한다.
+        self.scene.robot.spawn.rigid_props.disable_gravity = True
