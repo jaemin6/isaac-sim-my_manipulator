@@ -33,12 +33,27 @@ GOAL_Z              = (0.60, 0.80)
 # 손끝이 (0.40, 0, 0.70)에서 수직 아래를 보는 자세 (FrankaIK로 계산).
 # 예제의 시작 자세는 손끝 높이가 0.39라서 테이블 속에 들어간다.
 READY_ARM           = (0.0, -0.235, 0.0, -1.336, 0.0, 1.102, 0.785)
+HOLD_DIST           = 0.03   # 큐브가 손끝 중심에서 이 안에 있으면 쥔 것으로 본다 (제대로 쥐면 약 0.006)
 
 
 def cube_yaw(env):
     """큐브의 회전각. 정사각형은 90도마다 같은 모양이므로 같은 값이 나오게 4배각으로 나타낸다."""
     yaw = euler_xyz_from_quat(env.scene["object"].data.root_quat_w)[2]
     return torch.stack([torch.cos(4 * yaw), torch.sin(4 * yaw)], dim=1)
+
+
+def is_held(env):
+    """큐브가 손가락 사이에 있으면 1, 아니면 0"""
+    hand = env.scene["ee_frame"].data.target_pos_w[:, 0]
+    return ((env.scene["object"].data.root_pos_w - hand).norm(dim=1) < HOLD_DIST).float()
+
+
+def held_and_lifted(env, minimal_height):
+    return is_held(env) * mdp.object_is_lifted(env, minimal_height)
+
+
+def held_goal_distance(env, std, minimal_height, command_name):
+    return is_held(env) * mdp.object_goal_distance(env, std, minimal_height, command_name)
 
 
 @configclass
@@ -110,3 +125,8 @@ class MainLiftEnvCfg(MyLiftEnvCfg):
         # 큐브를 돌려 놓고, 돌아간 각도를 모델에 알려 준다 (관측 36개 → 38개)
         self.events.reset_object_position.params["pose_range"]["yaw"] = (-math.pi, math.pi)
         self.observations.policy.cube_yaw = ObservationTermCfg(func=cube_yaw)
+
+        # 예제의 보상은 큐브 높이만 봐서 던졌다 받기를 배웠다. 쥐고 있을 때만 점수를 준다.
+        self.rewards.lifting_object.func = held_and_lifted
+        self.rewards.object_goal_tracking.func = held_goal_distance
+        self.rewards.object_goal_tracking_fine_grained.func = held_goal_distance
