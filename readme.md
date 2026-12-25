@@ -29,7 +29,9 @@ my_manipulator/
 │   └── world.py             # 시뮬레이션 환경 + ROS2 Bridge
 ├── controllers/
 │   ├── unified_controller.py # 전체 제어 로직 (Phase 관리)
-│   ├── vision_control.py     # Phase 3: 비전 파지 상태머신
+│   ├── joint_control.py      # 1번 모드: 관절 제어
+│   ├── ik_control.py         # 2번 모드: IK 제어
+│   ├── vision_control.py     # 3번 모드: 비전 파지 상태머신
 │   └── ros2_controller.py    # 별도 터미널용 ROS2 조작 노드
 │
 ├── vision/
@@ -38,7 +40,7 @@ my_manipulator/
 │   └── generate_dataset.py  # 데이터셋 생성
 │
 ├── utils/
-│   ├── cube_utils.py        # 큐브 위치 / 무작위 재배치 / attach (Phase 1, 2)
+│   ├── cube_utils.py        # 큐브 위치 / 무작위 재배치 / attach (1, 2번 모드)
 │   └── franka_ik.py         # Lula IK 경로 계획
 │
 ├── config/                  # 설정 파일
@@ -47,7 +49,7 @@ my_manipulator/
 ├── eval_vision_grasp.py     # 무작위 배치 성공률 평가
 ├── record_demo.py           # README용 데모 영상 녹화
 ├── camera_debug.py          # 카메라 디버깅
-├── img/                     # 결과 이미지
+├── img/                     # 결과 이미지, 비교 영상
 └── readme.md
 ```
 
@@ -78,9 +80,6 @@ my_manipulator/
 /isaac/depth
 /isaac/camera_info
 ```
-
-### 📷 구조
-(여기에 시뮬레이션 화면 이미지 추가)
 
 ---
 
@@ -168,16 +167,21 @@ RGB → YOLO bbox → bbox 안의 depth를 월드 좌표로 변환
 ### 🎮 조작
 
 ```
-1 / 2 / 3 → Phase 선택 (비전 파지는 3)
+1         → 관절 제어 (정답 좌표 사용)
+2         → IK 제어 (정답 좌표 사용)
+3         → 비전 파지 (카메라만 사용)
+4         → 강화학습 (준비중, 지금은 rl_robot/에서 따로 실행)
 SPACE     → Grasp 실행
 P         → Place
 M         → 4개 큐브 스태킹
 N         → 큐브 무작위 재배치 (위치 + 회전)
 ```
 
+이 번호는 프로그램의 제어 모드이고, 이 문서 제목의 Phase 1~4(개발 단계)와는 다릅니다.
+
 ---
 
-## ⚙️ 동작 흐름 (Phase 3)
+## ⚙️ 동작 흐름 (3번 비전 파지)
 
 ```
 1. 카메라 촬영 → YOLO + depth로 위치와 회전각 추정
@@ -194,8 +198,8 @@ N         → 큐브 무작위 재배치 (위치 + 회전)
 ## 🧩 핵심 로직
 
 ### 📍 Grasp 방식
-- Phase 3: 손가락 힘과 마찰만으로 파지
-- Phase 1, 2: 비교용. 정답 좌표와 Fixed Joint 사용
+- 3번 비전 파지: 손가락 힘과 마찰만으로 파지
+- 1, 2번: 비교용. 정답 좌표와 Fixed Joint 사용
 
 ### 📍 안정성 처리
 - 수직 경로를 아래에서 위로 연속되게 풀어 IK 자세가 튀는 것을 방지
@@ -280,6 +284,7 @@ N         → 큐브 무작위 재배치 (위치 + 회전)
 
 ```bash
 ros2 topic pub /stack_command std_msgs/String "data: 'start'" --once   # start / stop / reset / status
+# 놓을 위치 지정은 /target_pose (geometry_msgs/Pose)
 ```
 
 ### RViz2
