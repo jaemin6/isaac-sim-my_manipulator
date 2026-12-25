@@ -107,7 +107,7 @@ cd ~/isaac-sim
 ### 📁 결과 구조
 
 ```
-dataset/
+yolo/dataset/
 ├── images/
 │   ├── train/
 │   └── val/
@@ -132,9 +132,13 @@ dataset/
 ./python.sh -c "
 from ultralytics import YOLO
 model = YOLO('yolov8n.pt')
-model.train(data='dataset/cubes.yaml', epochs=100)
+D = 'standalone_examples/my_manipulator/yolo'
+model.train(data=f'{D}/dataset/cubes.yaml', epochs=100, imgsz=640, project=f'{D}/runs', name='cubes_v1')
 "
 ```
+
+데이터셋과 학습된 모델은 저장소에 없습니다. 처음 받았다면 Phase 2의 데이터셋 생성과 이 학습을 먼저 실행하고,
+`controllers/vision_control.py`의 `YOLO_MODEL_PATH`를 자신의 경로로 바꿔야 합니다.
 
 ### 🔍 Detection 방식 (YOLO + Depth)
 
